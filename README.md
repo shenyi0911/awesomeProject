@@ -1,6 +1,6 @@
 # awesomeProject
 
-算法库管理 + 算法运行时编排服务（Go + Gin + PostgreSQL + S3 兼容对象存储 + Dapr）。
+算法库管理 + 算法运行时编排服务（Go + Gin + PostgreSQL + 自研 SigV4 S3 客户端 + RustFS/任意 S3 兼容存储 + Dapr）。
 
 ## 分层结构
 
@@ -27,7 +27,7 @@ awesomeProject/
 │   │   ├── implement/             # PostgreSQL 仓储实现
 │   │   └── mapper/sql/            # 内嵌 SQL（-- name: Xxx）
 │   ├── runtime/                   # 算法运行时编排（dapr run、暂存、健康检查、自愈、发布闸门）
-│   ├── filestorage/               # S3 兼容对象存储实现
+│   ├── filestorage/               # S3 兼容对象存储实现（自研 SigV4，零第三方 SDK）
 │   └── router/                    # 路由注册
 └── pkg/                           # logger / response / reqctx / utils
 ```
@@ -45,6 +45,8 @@ go run .
 
 服务默认监听 `http://localhost:8080`；`/health` 为存活检查，`/ready` 为就绪检查（PostgreSQL、对象存储、dapr 可执行文件与运行时 workspace）。
 也可以使用 `start-dev.ps1`（会先拉起 PostgreSQL 与 RustFS 容器）。
+
+> 本地用 RustFS 容器时，默认账号为 `rustfsadmin` / `rustfsadmin`，对应 `start-rustfs-docker.ps1` 中设置的环境变量；记得同步到 `.env` 的 `S3_ACCESS_KEY` / `S3_SECRET_KEY`。
 
 ## 配置
 
