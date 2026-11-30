@@ -60,7 +60,7 @@ $dockerArgs = @(
     'run', '-d', '--name', 'rustfs', '--restart', 'unless-stopped',
     '-p', '9000:9000', '-p', '9001:9001',
     '-v', 'rustfs-data:/data',
-    '-e', 'RUSTFS_ACCESS_KEY=minioadmin', '-e', 'RUSTFS_SECRET_KEY=minioadmin',
+    '-e', 'RUSTFS_ACCESS_KEY=rustfsadmin', '-e', 'RUSTFS_SECRET_KEY=rustfsadmin',
     '-e', 'RUSTFS_ADDRESS=:9000', '-e', 'RUSTFS_CONSOLE_ADDRESS=:9001',
     '-e', 'RUSTFS_CONSOLE_ENABLE=true', '-e', 'RUSTFS_OBS_LOGGER_LEVEL=error',
     '-e', 'RUSTFS_OBS_LOG_DIRECTORY=/var/log/rustfs/',
