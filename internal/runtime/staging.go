@@ -442,7 +442,9 @@ func (m *Manager) removeStagingRoot(code string) {
 
 // sanitizeRel turns an object storage relative path into a safe local relative path without traversal.
 func sanitizeRel(p string) (string, error) {
-	p = filepath.ToSlash(p)
+	// Object keys are slash-separated, but callers may pass Windows-style separators. Normalize
+	// both, independent of the host OS, so the result is identical on Windows and Linux.
+	p = strings.ReplaceAll(p, `\`, "/")
 	if filepath.IsAbs(p) || strings.HasPrefix(p, "/") {
 		return "", fmt.Errorf("absolute path is not allowed: %q", p)
 	}
