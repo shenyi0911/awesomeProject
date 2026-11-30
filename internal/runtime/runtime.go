@@ -87,13 +87,40 @@ type Options struct {
 	ObserveAlgorithm func(code, method string, d time.Duration)
 }
 
-// DefaultWorkspace returns the default staging root (under the user cache directory, outside the source tree).
+// DefaultWorkspace returns the default staging root, preferring the user cache directory and
+// falling back to the OS temp directory when the cache path is not writable.
 func DefaultWorkspace() string {
-	base, err := os.UserCacheDir()
-	if err != nil || base == "" {
-		return "runtime-workspace"
+	candidate := ""
+	if base, err := os.UserCacheDir(); err == nil && base != "" {
+		candidate = filepath.Join(base, "algorithm-platform", "runtime-workspace")
+		if workspaceWritable(candidate) {
+			return candidate
+		}
+		logger.Warn("user cache workspace is not writable, falling back to the temp directory", "path", candidate)
 	}
-	return filepath.Join(base, "algorithm-platform", "runtime-workspace")
+	temp := filepath.Join(os.TempDir(), "algorithm-platform", "runtime-workspace")
+	if workspaceWritable(temp) {
+		return temp
+	}
+	if candidate != "" {
+		return candidate
+	}
+	return "runtime-workspace"
+}
+
+// workspaceWritable creates dir when needed and verifies that a temp file can be written and removed.
+func workspaceWritable(dir string) bool {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return false
+	}
+	f, err := os.CreateTemp(dir, ".write-check-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
 }
 
 type relCacheEntry struct {
