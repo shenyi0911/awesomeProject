@@ -60,7 +60,7 @@ jobs:
           govulncheck ./...
 
       - name: Test
-        run: go test -race ./...
+        run: go test -race -v -count=1 ./... 2>&1 | tee /tmp/test-race.log; exit ${PIPESTATUS[0]}
 
   build-windows:
     runs-on: windows-latest
