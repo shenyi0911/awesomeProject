@@ -61,10 +61,10 @@ type AlgoInstance struct {
 	stagingDir string // Local staging directory.
 	version    string
 	versionID  string
-	appPort  int
-	daprHTTP int
-	daprGRPC int
-	cmd      *exec.Cmd
+	appPort    int
+	daprHTTP   int
+	daprGRPC   int
+	cmd        *exec.Cmd
 	stopping   bool
 	restarts   int
 	initErr    error
@@ -83,9 +83,9 @@ type Options struct {
 	InvokeTimeout       time.Duration
 	MaxResponseBytes    int64                // Caps one algorithm response; <=0 uses the built-in default.
 	MaxRestarts         int                  // Maximum automatic restarts after an abnormal exit; <=0 disables restarts.
-	Resolver     port.VersionResolver // Source of truth for versions.
-	Downloader   port.BlobDownloader  // Object storage download.
-	PortResolver port.PortResolver    // Reads and writes algorithm listen ports.
+	Resolver            port.VersionResolver // Source of truth for versions.
+	Downloader          port.BlobDownloader  // Object storage download.
+	PortResolver        port.PortResolver    // Reads and writes algorithm listen ports.
 }
 
 // DefaultWorkspace returns the default staging root, preferring the user cache directory and
