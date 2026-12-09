@@ -225,17 +225,9 @@ func (m *Manager) kill(inst *AlgoInstance) {
 	inst.version = ""
 	inst.versionID = ""
 	inst.stagingDir = ""
-	proxy := inst.proxy
-	proxyPort := inst.proxyPort
-	inst.proxy = nil
-	inst.proxyPort = 0
 	inst.mu.Unlock()
 
 	killProcessTree(cmd)
-	if proxy != nil {
-		_ = proxy.Close()
-	}
-	m.releasePorts(proxyPort)
 	if staging != "" {
 		if err := os.RemoveAll(staging); err != nil {
 			logger.Warn("clean staging directory failed", "dir", staging, "error", err)
@@ -252,17 +244,9 @@ func (m *Manager) killProcess(inst *AlgoInstance) {
 	inst.stopping = true
 	cmd := inst.cmd
 	inst.cmd = nil
-	proxy := inst.proxy
-	proxyPort := inst.proxyPort
-	inst.proxy = nil
-	inst.proxyPort = 0
 	inst.healthy.Store(false)
 	inst.mu.Unlock()
 	killProcessTree(cmd)
-	if proxy != nil {
-		_ = proxy.Close()
-	}
-	m.releasePorts(proxyPort)
 }
 
 // isReleased reports whether the algorithm's latest version is released.
@@ -367,18 +351,12 @@ func (m *Manager) watchProcess(inst *AlgoInstance, cmd *exec.Cmd, exitCh chan st
 	close(exitCh)
 
 	inst.mu.Lock()
-	var proxy *http.Server
 	if inst.cmd == cmd {
 		inst.cmd = nil
-		proxy = inst.proxy
-		inst.proxy = nil
 	}
 	inst.healthy.Store(false)
 	stopping := inst.stopping
 	inst.mu.Unlock()
-	if proxy != nil {
-		_ = proxy.Close()
-	}
 
 	if stopping {
 		logger.Info("algorithm process reclaimed", "code", inst.Code)

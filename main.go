@@ -100,9 +100,6 @@ func main() {
 		Resolver:            verRepo,
 		Downloader:          fileStorage,
 		PortResolver:        algoRepo,
-		ObserveAlgorithm: func(code, method string, d time.Duration) {
-			registry.ObserveInvokePhase(code, method, platformmetrics.PhaseAlgorithm, d)
-		},
 	})
 	// Version service owns publish/archive end to end, including process launch and reclamation.
 	// algoSvc depends on verSvc to cascade version cleanup when an algorithm is deleted.

@@ -95,18 +95,6 @@ func TestRewriteEntryPython(t *testing.T) {
 	}
 }
 
-func TestProxyMethodLabeling(t *testing.T) {
-	if proxyMethod("/calculate") != "calculate" {
-		t.Fatal("expected method label calculate")
-	}
-	if proxyMethod("/healthz") != "" || proxyMethod("/dapr/config") != "" || proxyMethod("/") != "" {
-		t.Fatal("health/metrics/dapr probes must be skipped")
-	}
-	if proxyMethod("/../escape") != "other" {
-		t.Fatal("unsafe paths must map to other")
-	}
-}
-
 func TestValidDaprMethod(t *testing.T) {
 	for _, m := range []string{"calculate", "v1.calc", "calc_v1"} {
 		if !validDaprMethod(m) {
