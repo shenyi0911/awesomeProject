@@ -21,17 +21,19 @@ package runtime
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"awesomeProject/internal/domain/manifest"
-	"awesomeProject/internal/domain/port"
-	"awesomeProject/pkg/logger"
+	"algorithm-platform/internal/domain/manifest"
+	"algorithm-platform/internal/domain/port"
+	"algorithm-platform/pkg/logger"
 )
 
 // statusReleased is the released status, matching enum.VersionStatusReleased.
@@ -39,6 +41,9 @@ const statusReleased = "released"
 
 // startupLaunchConcurrency bounds how many algorithms are registered and launched at once on startup.
 const startupLaunchConcurrency = 4
+
+// staleStopTimeout bounds how long startup waits for an orphaned dapr sidecar to stop.
+const staleStopTimeout = 10 * time.Second
 
 // Startup retry and shutdown constants.
 const (
@@ -61,6 +66,7 @@ type AlgoInstance struct {
 	daprHTTP   int
 	daprGRPC   int
 	proxy      *http.Server
+	proxyPort  int
 	cmd        *exec.Cmd
 	stopping   bool
 	restarts   int
@@ -78,6 +84,7 @@ type Options struct {
 	ReleaseCheckEnabled bool
 	ReleaseCacheTTL     time.Duration
 	InvokeTimeout       time.Duration
+	MaxResponseBytes    int64                // Caps one algorithm response; <=0 uses the built-in default.
 	MaxRestarts         int                  // Maximum automatic restarts after an abnormal exit; <=0 disables restarts.
 	Resolver            port.VersionResolver // Source of truth for versions.
 	Downloader          port.BlobDownloader  // Object storage download.
@@ -196,6 +203,11 @@ func (m *Manager) Start(ctx context.Context) {
 		m.trackLaunch(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
+			if runtime.GOOS == "windows" {
+				// A forced debug stop does not propagate to child processes, so the previous
+				// session's algorithm may still hold its listen port. Stop it before launching.
+				m.stopStaleInstance(code)
+			}
 			inst, rerr := m.registerCode(ctx, code)
 			if rerr != nil {
 				logger.Warn("register algorithm failed, skip launch", "code", code, "error", rerr)
@@ -203,6 +215,19 @@ func (m *Manager) Start(ctx context.Context) {
 			}
 			m.launchWithRetry(ctx, inst)
 		})
+	}
+}
+
+// stopStaleInstance stops an orphaned dapr sidecar for code, releasing the algorithm port it holds.
+// It is best-effort: dapr returns an error when no instance with that app ID is running.
+func (m *Manager) stopStaleInstance(code string) {
+	ctx, cancel := context.WithTimeout(context.Background(), staleStopTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, m.opts.DaprBin, "stop", "--app-id", code)
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	if err := cmd.Run(); err == nil {
+		logger.Info("stopped stale dapr instance", "code", code)
 	}
 }
 

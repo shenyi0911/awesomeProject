@@ -1,4 +1,4 @@
-package metrics
+package metrics_test
 
 import (
 	"net/http"
@@ -6,12 +6,14 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"algorithm-platform/internal/metrics"
 )
 
 func TestExposition(t *testing.T) {
-	m := New()
+	m := metrics.New()
 	m.ObserveHTTP("GET", "/api/v1/algorithms", 200, 20*time.Millisecond)
-	m.ObserveInvokePhase("demo", "calculate", PhaseDaprCall, 120*time.Millisecond)
+	m.ObserveInvokePhase("demo", "calculate", metrics.PhaseDaprCall, 120*time.Millisecond)
 	m.IncInvoke("demo", "calculate", 200)
 
 	rec := httptest.NewRecorder()
@@ -34,8 +36,8 @@ func TestExposition(t *testing.T) {
 }
 
 func TestNilMetricsIsSafe(t *testing.T) {
-	var m *Metrics
+	var m *metrics.Metrics
 	m.ObserveHTTP("GET", "/", 200, time.Millisecond)
-	m.ObserveInvokePhase("demo", "calculate", PhaseTotal, time.Millisecond)
+	m.ObserveInvokePhase("demo", "calculate", metrics.PhaseTotal, time.Millisecond)
 	m.IncInvoke("demo", "calculate", 200)
 }

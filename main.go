@@ -14,17 +14,17 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"awesomeProject/internal/app"
-	"awesomeProject/internal/config"
-	"awesomeProject/internal/domain/implement"
-	"awesomeProject/internal/filestorage"
-	"awesomeProject/internal/handler"
-	platformmetrics "awesomeProject/internal/metrics"
-	"awesomeProject/internal/repository/dao"
-	repoimpl "awesomeProject/internal/repository/implement"
-	"awesomeProject/internal/router"
-	"awesomeProject/internal/runtime"
-	"awesomeProject/pkg/logger"
+	"algorithm-platform/internal/app"
+	"algorithm-platform/internal/config"
+	"algorithm-platform/internal/domain/serviceimpl"
+	"algorithm-platform/internal/filestorage"
+	"algorithm-platform/internal/handler"
+	platformmetrics "algorithm-platform/internal/metrics"
+	"algorithm-platform/internal/repository/dao"
+	"algorithm-platform/internal/repository/gormrepo"
+	"algorithm-platform/internal/router"
+	"algorithm-platform/internal/runtime"
+	"algorithm-platform/pkg/logger"
 )
 
 func main() {
@@ -45,20 +45,26 @@ func main() {
 	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancelStartup()
 
-	db, err := dao.OpenSQLDB(startupCtx, cfg.Repository.SQL.Driver, cfg.Repository.SQL.DSN)
+	db, err := dao.OpenGORMDB(startupCtx, cfg.Repository.SQL.Driver, cfg.Repository.SQL.DSN,
+		cfg.Repository.SQL.AutoMigrate != nil && *cfg.Repository.SQL.AutoMigrate)
 	if err != nil {
 		logger.Error("open sql repository failed", "error", err)
 		os.Exit(1)
 	}
-	db.SetMaxOpenConns(cfg.Repository.SQL.MaxOpenConns)
-	db.SetMaxIdleConns(cfg.Repository.SQL.MaxIdleConns)
-	db.SetConnMaxLifetime(cfg.Repository.SQL.ConnMaxLifetime.D())
-	db.SetConnMaxIdleTime(cfg.Repository.SQL.ConnMaxIdleTime.D())
+	sqlDB, err := db.DB()
+	if err != nil {
+		logger.Error("get underlying sql db failed", "error", err)
+		os.Exit(1)
+	}
+	sqlDB.SetMaxOpenConns(cfg.Repository.SQL.MaxOpenConns)
+	sqlDB.SetMaxIdleConns(cfg.Repository.SQL.MaxIdleConns)
+	sqlDB.SetConnMaxLifetime(cfg.Repository.SQL.ConnMaxLifetime.D())
+	sqlDB.SetConnMaxIdleTime(cfg.Repository.SQL.ConnMaxIdleTime.D())
 
-	algoRepo := repoimpl.NewSQLAlgorithmRepository(db)
-	verRepo := repoimpl.NewSQLVersionRepository(db)
-	infoRepo := repoimpl.NewInfoRepository(algoRepo, verRepo)
-	sessRepo := repoimpl.NewSQLSessionRepository(db)
+	algoRepo := gormrepo.NewGORMAlgorithmRepository(db)
+	verRepo := gormrepo.NewGORMVersionRepository(db)
+	infoRepo := gormrepo.NewInfoRepository(algoRepo, verRepo)
+	sessRepo := gormrepo.NewGORMSessionRepository(db)
 
 	fileStorage, err := filestorage.NewS3FileStorage(
 		cfg.FileStorage.S3.Endpoint,
@@ -72,48 +78,50 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Service layer: algoSvc depends on verSvc to cascade version cleanup when an algorithm is deleted.
-	verSvc := implement.NewVersionService(algoRepo, verRepo, fileStorage)
-	infoSvc := implement.NewInfoService(infoRepo)
+	infoSvc := serviceimpl.NewInfoService(infoRepo)
 
 	// Session service: sessions are persisted in PostgreSQL and expired ones are purged periodically.
-	sessSvc := implement.NewSessionService(sessRepo, cfg.Session.TTL.D(), cfg.Session.MaxPerAlgorithm)
+	sessSvc := serviceimpl.NewSessionService(sessRepo, cfg.Session.TTL.D(), cfg.Session.MaxPerAlgorithm,
+		cfg.Session.TouchInterval.D())
 
 	lifeCtx, stopLife := context.WithCancel(context.Background())
 	sessSvc.StartGC(lifeCtx, cfg.Session.GCInterval.D())
 
 	// Runtime orchestrator: launches published algorithms on startup and starts/stops processes on publish/archive.
-	platformMetrics := platformmetrics.New()
+	registry := platformmetrics.New()
 	rtMgr := runtime.New(runtime.Options{
 		Workspace:           cfg.Runtime.Workspace,
 		DaprBin:             cfg.Runtime.DaprBin,
 		ReleaseCheckEnabled: cfg.Runtime.ReleaseCheck,
 		ReleaseCacheTTL:     cfg.Runtime.ReleaseCacheTTL.D(),
 		InvokeTimeout:       cfg.Runtime.InvokeTimeout.D(),
+		MaxResponseBytes:    cfg.Runtime.MaxResponseBytes,
 		MaxRestarts:         cfg.Runtime.MaxRestarts,
 		Resolver:            verRepo,
 		Downloader:          fileStorage,
 		PortResolver:        algoRepo,
 		ObserveAlgorithm: func(code, method string, d time.Duration) {
-			platformMetrics.ObserveInvokePhase(code, method, platformmetrics.PhaseAlgorithm, d)
+			registry.ObserveInvokePhase(code, method, platformmetrics.PhaseAlgorithm, d)
 		},
 	})
-	algoSvc := implement.NewAlgorithmService(algoRepo, verSvc, sessSvc, fileStorage, rtMgr)
+	// Version service owns publish/archive end to end, including process launch and reclamation.
+	// algoSvc depends on verSvc to cascade version cleanup when an algorithm is deleted.
+	verSvc := serviceimpl.NewVersionService(algoRepo, verRepo, fileStorage, rtMgr)
+	algoSvc := serviceimpl.NewAlgorithmService(algoRepo, verSvc, sessSvc, fileStorage, rtMgr)
 	rtMgr.Start(lifeCtx)
 
-	// Application layer: orchestration for publish/launch/rollback and invoke/session/forward.
-	versionApp := app.NewVersionApp(verSvc, rtMgr)
-	invokeApp := app.NewInvokeApp(rtMgr, algoSvc, sessSvc, cfg.Session.StatefulCacheTTL.D(), platformMetrics)
+	// Application layer: orchestration for invoke -> session -> forward.
+	invokeApp := app.NewInvokeApp(rtMgr, algoSvc, sessSvc, cfg.Session.StatefulCacheTTL.D(), cfg.Session.LockWait.D(), registry)
 	// Algorithm updates/deletes must drop cached invocation metadata immediately.
 	algoSvc.SetMetaInvalidator(invokeApp.InvalidateMeta)
 
 	deps := &router.Dependencies{
 		AlgorithmHandler: handler.NewAlgorithmHandler(algoSvc),
-		VersionHandler:   handler.NewVersionHandler(verSvc, versionApp, cfg.Server.MaxFileBytes),
+		VersionHandler:   handler.NewVersionHandler(verSvc, cfg.Server.MaxFileBytes),
 		InfoHandler:      handler.NewInfoHandler(infoSvc),
 		CalculateHandler: handler.NewCalculateHandler(invokeApp),
 		Readiness: func(ctx context.Context) error {
-			if err := db.PingContext(ctx); err != nil {
+			if err := sqlDB.PingContext(ctx); err != nil {
 				return fmt.Errorf("database ping failed: %w", err)
 			}
 			if _, err := exec.LookPath(cfg.Runtime.DaprBin); err != nil {
@@ -135,14 +143,17 @@ func main() {
 			_ = os.Remove(name)
 			return fileStorage.Health(ctx)
 		},
-		AuthToken:        cfg.Auth.Token,
-		AuthOperator:     cfg.Auth.Operator,
-		CORSAllowOrigins: cfg.Server.CORSAllowOrigins,
-		MaxJSONBody:      cfg.Server.MaxJSONBody,
-		MaxUploadBody:    cfg.Server.MaxUploadBody,
-		MaxFileBytes:     cfg.Server.MaxFileBytes,
-		MultipartMemory:  cfg.Server.MaxMultipartMemory,
-		Metrics:          platformMetrics,
+		AuthToken:          cfg.Auth.Token,
+		AuthOperator:       cfg.Auth.Operator,
+		CORSAllowOrigins:   cfg.Server.CORSAllowOrigins,
+		TrustedProxies:     cfg.Server.TrustedProxies,
+		MaxJSONBody:        cfg.Server.MaxJSONBody,
+		MaxUploadBody:      cfg.Server.MaxUploadBody,
+		MaxFileBytes:       cfg.Server.MaxFileBytes,
+		MultipartMemory:    cfg.Server.MaxMultipartMemory,
+		RateLimitPerSecond: rateLimitPerSecond(cfg),
+		RateLimitBurst:     rateLimitBurst(cfg),
+		Metrics:            registry,
 	}
 
 	srv := &http.Server{
@@ -183,13 +194,27 @@ func main() {
 	// Stop background tasks and algorithm processes before closing the database.
 	stopLife()
 	rtMgr.Stop()
-	if err := db.Close(); err != nil {
+	if err := sqlDB.Close(); err != nil {
 		logger.Warn("close db failed", "error", err)
 	}
 	logger.Info("server exited")
 	if exitCode != 0 {
 		os.Exit(exitCode)
 	}
+}
+
+func rateLimitPerSecond(cfg *config.Config) float64 {
+	if !cfg.Server.RateLimit.Enabled {
+		return 0
+	}
+	return cfg.Server.RateLimit.PerSecond
+}
+
+func rateLimitBurst(cfg *config.Config) int {
+	if !cfg.Server.RateLimit.Enabled {
+		return 0
+	}
+	return cfg.Server.RateLimit.Burst
 }
 
 func setupLogger(levelStr string) {

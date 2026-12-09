@@ -11,10 +11,10 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"awesomeProject/pkg/logger"
-	"awesomeProject/pkg/reqctx"
-	"awesomeProject/pkg/response"
-	"awesomeProject/pkg/utils"
+	"algorithm-platform/internal/idgen"
+	"algorithm-platform/pkg/logger"
+	"algorithm-platform/pkg/reqctx"
+	"algorithm-platform/pkg/response"
 )
 
 // RequestID assigns or propagates X-Request-Id so logs can be correlated across services.
@@ -22,7 +22,7 @@ func RequestID() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id := c.GetHeader("X-Request-Id")
 		if id == "" {
-			id = utils.NewID("req_")
+			id = idgen.New("req_")
 		}
 		c.Header("X-Request-Id", id)
 		c.Request = c.Request.WithContext(reqctx.WithID(c.Request.Context(), id))
@@ -46,10 +46,10 @@ func AccessLog() gin.HandlerFunc {
 	}
 }
 
-// CORS allows cross-origin requests. An empty allowlist or "*" allows every origin; otherwise the
-// request Origin must be in the list and is echoed back.
+// CORS allows cross-origin requests. "*" allows every origin; an empty allowlist disables
+// cross-origin access; otherwise the request Origin must be in the list and is echoed back.
 func CORS(allowedOrigins []string) gin.HandlerFunc {
-	allowAll := len(allowedOrigins) == 0
+	allowAll := false
 	allowed := make(map[string]struct{}, len(allowedOrigins))
 	for _, o := range allowedOrigins {
 		o = strings.TrimSpace(o)

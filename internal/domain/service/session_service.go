@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"awesomeProject/internal/domain/do/entity"
+	"algorithm-platform/internal/domain/do/entity"
 )
 
 // SessionService handles session orchestration (mint, validation and renewal, expiry cleanup).

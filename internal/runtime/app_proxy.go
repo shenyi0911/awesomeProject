@@ -10,18 +10,33 @@ import (
 	"strings"
 	"time"
 
-	"awesomeProject/pkg/logger"
+	"algorithm-platform/pkg/logger"
 )
 
 // startAppProxy starts a local reverse proxy in front of the algorithm app. Dapr talks to this proxy,
 // which lets the platform measure time spent inside the algorithm (per method) without scraping daprd.
 func (m *Manager) startAppProxy(inst *AlgoInstance) (*http.Server, int, error) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	inst.mu.Lock()
+	appPort, httpPort, grpcPort := inst.appPort, inst.daprHTTP, inst.daprGRPC
+	inst.mu.Unlock()
+
+	// Reserve the proxy port explicitly instead of binding :0. A random ephemeral port can land on
+	// the algorithm's reserved-but-not-yet-bound APP_PORT, which makes the app exit with
+	// "address already in use" and the health check never passes.
+	proxyPort := m.reservePort(appPort, httpPort, grpcPort)
+	if proxyPort <= 0 {
+		return nil, 0, fmt.Errorf("listen algorithm app proxy failed: no free port available")
+	}
+	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", proxyPort))
 	if err != nil {
+		m.releasePorts(proxyPort)
 		return nil, 0, fmt.Errorf("listen algorithm app proxy failed: %w", err)
 	}
-	target := &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", inst.appPort)}
+	target := &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", appPort)}
 	proxy := httputil.NewSingleHostReverseProxy(target)
+	// Flush after every write so streaming responses (SSE, progress output) from algorithms pass
+	// through without being buffered until the end of the call.
+	proxy.FlushInterval = -1
 	srv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			method := proxyMethod(r.URL.Path)
@@ -39,8 +54,10 @@ func (m *Manager) startAppProxy(inst *AlgoInstance) (*http.Server, int, error) {
 			logger.Warn("algorithm app proxy stopped", "code", inst.Code, "error", err)
 		}
 	}()
-	port := listener.Addr().(*net.TCPAddr).Port
-	return srv, port, nil
+	inst.mu.Lock()
+	inst.proxyPort = proxyPort
+	inst.mu.Unlock()
+	return srv, proxyPort, nil
 }
 
 // proxyMethod maps an app request path to a bounded method label; health probes are skipped.

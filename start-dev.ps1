@@ -90,7 +90,8 @@ if (-not $rfsUp) {
 }
 Write-Host '  RustFS 已就绪。' -ForegroundColor Green
 
-# 3) 后端：Go 服务（端口 8080）。直接开窗口运行，Gin / Dapr 日志在窗口里实时可见。
+# 3) 后端：Go 服务（端口 8080）。直接开窗口运行；平台日志在窗口里实时可见，
+#    算法进程/daprd 日志按实例写入 runtime workspace 的 <code>/logs/instance-*.log。
 Write-Host '[3/4] 启动后端 (Go, :8080) ...' -ForegroundColor Cyan
 $goPath = Assert-Command 'go'
 $beDir  = 'C:\Users\Lenovo\GolandProjects\awesomeProject'

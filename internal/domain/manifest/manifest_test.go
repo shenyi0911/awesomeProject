@@ -1,9 +1,13 @@
-package manifest
+package manifest_test
 
-import "testing"
+import (
+	"testing"
+
+	"algorithm-platform/internal/domain/manifest"
+)
 
 func TestParseMinimalDefaults(t *testing.T) {
-	m, err := Parse([]byte("entry: python main.py\n"))
+	m, err := manifest.Parse([]byte("entry: python main.py\n"))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -22,7 +26,7 @@ func TestParseMinimalDefaults(t *testing.T) {
 }
 
 func TestParseEmptyInput(t *testing.T) {
-	m, err := Parse(nil)
+	m, err := manifest.Parse(nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -61,7 +65,7 @@ methods:
       response: '{"value":1}'
   - name: status
 `
-	m, err := Parse([]byte(doc))
+	m, err := manifest.Parse([]byte(doc))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -116,7 +120,7 @@ dependencies:
   - numpy
   - pandas==2.0
 `
-	m, err := Parse([]byte(doc))
+	m, err := manifest.Parse([]byte(doc))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -133,7 +137,7 @@ methods:
     params:
       - key|string
 `
-	m, err := Parse([]byte(doc))
+	m, err := manifest.Parse([]byte(doc))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -155,7 +159,7 @@ methods:
       request: '{"url":"http://example.com/#frag","id":1}'
       response: '{"text":"a: b # not a comment"}'
 `
-	m, err := Parse([]byte(doc))
+	m, err := manifest.Parse([]byte(doc))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -169,13 +173,13 @@ methods:
 }
 
 func TestParseInvalidYAML(t *testing.T) {
-	if _, err := Parse([]byte("entry: [unclosed\n")); err == nil {
+	if _, err := manifest.Parse([]byte("entry: [unclosed\n")); err == nil {
 		t.Fatal("expected a parse error")
 	}
 }
 
 func TestParseQuotedPort(t *testing.T) {
-	m, err := Parse([]byte("entry: python main.py\nport: \"8081\"\n"))
+	m, err := manifest.Parse([]byte("entry: python main.py\nport: \"8081\"\n"))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

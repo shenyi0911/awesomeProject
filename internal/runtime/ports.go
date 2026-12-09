@@ -5,8 +5,9 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"time"
 
-	"awesomeProject/pkg/logger"
+	"algorithm-platform/pkg/logger"
 )
 
 // Port allocation retry budgets.
@@ -70,6 +71,7 @@ func (m *Manager) registerCode(ctx context.Context, code string) (*AlgoInstance,
 
 	if initErr != nil {
 		// Do not keep a placeholder instance on init failure so later retries can succeed.
+		m.releasePorts(httpPort, grpcPort, finalPort)
 		m.mu.Lock()
 		if m.registry[code] == inst {
 			delete(m.registry, code)
@@ -89,15 +91,22 @@ func isPortFree(port int) bool {
 	if port <= 0 {
 		return false
 	}
-	addr, err := net.ResolveTCPAddr("tcp", "127.0.0.1:"+strconv.Itoa(port))
-	if err != nil {
+	addr := "127.0.0.1:" + strconv.Itoa(port)
+	// A connect attempt catches listeners even when Windows allows a second bind on the same
+	// port (a wildcard listener and a loopback listener can coexist there).
+	if conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond); err == nil {
+		_ = conn.Close()
 		return false
 	}
-	l, err := net.ListenTCP("tcp", addr)
-	if err != nil {
-		return false
+	// Bind both the wildcard and the loopback address: algorithms bind either form, and neither
+	// bind failing means the port is already taken.
+	for _, host := range []string{"0.0.0.0", "127.0.0.1"} {
+		l, err := net.Listen("tcp", host+":"+strconv.Itoa(port))
+		if err != nil {
+			return false
+		}
+		_ = l.Close()
 	}
-	_ = l.Close()
 	return true
 }
 

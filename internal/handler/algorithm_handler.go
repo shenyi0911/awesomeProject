@@ -3,10 +3,10 @@ package handler
 import (
 	"github.com/gin-gonic/gin"
 
-	"awesomeProject/internal/domain/do/request"
-	"awesomeProject/internal/domain/service"
-	"awesomeProject/pkg/response"
-	"awesomeProject/pkg/utils"
+	"algorithm-platform/internal/domain/do/request"
+	"algorithm-platform/internal/domain/service"
+	"algorithm-platform/internal/paging"
+	"algorithm-platform/pkg/response"
 )
 
 // AlgorithmHandler handles algorithm registration.
@@ -17,19 +17,6 @@ type AlgorithmHandler struct {
 // NewAlgorithmHandler creates the algorithm handler.
 func NewAlgorithmHandler(svc service.AlgorithmService) *AlgorithmHandler {
 	return &AlgorithmHandler{svc: svc}
-}
-
-// RegisterRoutes registers the routes.
-func (h *AlgorithmHandler) RegisterRoutes(rg *gin.RouterGroup) {
-	group := rg.Group("/algorithms")
-	{
-		group.POST("", h.Register)
-		group.PUT("/:id", h.Update)
-		group.DELETE("/:id", h.Delete)
-		group.GET("/:id", h.GetByID)
-		group.GET("/code/:code", h.GetByCode)
-		group.GET("", h.List)
-	}
 }
 
 // Register registers an algorithm; afterwards create v1 and upload files from the detail page.
@@ -56,7 +43,7 @@ func (h *AlgorithmHandler) Update(c *gin.Context) {
 	}
 	// The update user always comes from the authenticated context, never from the request body.
 	req.UpdateUser = operatorOf(c)
-	algo, err := h.svc.Update(c.Request.Context(), c.Param("id"), req)
+	algo, err := h.svc.Update(c.Request.Context(), req.ID, req)
 	if err != nil {
 		respondError(c, err)
 		return
@@ -66,7 +53,12 @@ func (h *AlgorithmHandler) Update(c *gin.Context) {
 
 // Delete deletes an algorithm; only allowed when its latest version is draft or archived.
 func (h *AlgorithmHandler) Delete(c *gin.Context) {
-	if err := h.svc.Delete(c.Request.Context(), c.Param("id")); err != nil {
+	var req request.DeleteAlgorithmRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Error(c, response.CodeBadRequest, err.Error())
+		return
+	}
+	if err := h.svc.Delete(c.Request.Context(), req.ID); err != nil {
 		respondError(c, err)
 		return
 	}
@@ -100,16 +92,21 @@ func (h *AlgorithmHandler) List(c *gin.Context) {
 		response.Error(c, response.CodeBadRequest, err.Error())
 		return
 	}
-	req.Limit, req.Offset = utils.NormalizePaging(req.Limit, req.Offset)
+	req.Limit, req.Offset = paging.Normalize(req.Limit, req.Offset)
 	list, total, err := h.svc.List(c.Request.Context(), req)
 	if err != nil {
 		respondError(c, err)
 		return
 	}
-	response.Success(c, gin.H{
+	data := gin.H{
 		"list":   list,
 		"total":  total,
 		"limit":  req.Limit,
 		"offset": req.Offset,
-	})
+	}
+	if len(list) > 0 {
+		// Keyset cursor for the next page; pass it back as afterId to skip deep offsets.
+		data["nextId"] = list[len(list)-1].ID
+	}
+	response.Success(c, data)
 }

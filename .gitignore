@@ -10,3 +10,6 @@ awesomeProject.exe
 
 # IDE
 .idea/
+.vscode/
+.trae/
+.screenshots/

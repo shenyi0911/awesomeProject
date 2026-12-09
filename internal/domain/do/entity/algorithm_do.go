@@ -3,7 +3,7 @@ package entity
 import (
 	"time"
 
-	"awesomeProject/internal/domain/enum"
+	"algorithm-platform/internal/domain/enum"
 )
 
 type Algorithm struct {

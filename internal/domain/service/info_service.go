@@ -3,7 +3,7 @@ package service
 import (
 	"context"
 
-	"awesomeProject/internal/domain/do/entity"
+	"algorithm-platform/internal/domain/do/entity"
 )
 
 // InfoService is the information query service.

@@ -5,6 +5,7 @@ package metrics
 
 import (
 	"fmt"
+	"hash/fnv"
 	"net/http"
 	"runtime"
 	"sort"
@@ -26,6 +27,14 @@ const (
 	PhaseTotal       = "total"
 )
 
+// maxSeriesPerMetric bounds label cardinality per metric name. Series beyond the limit collapse
+// into a single overflow series so user-controlled labels cannot grow memory without bound.
+const maxSeriesPerMetric = 5000
+
+// metricShards is the number of independent counter/histogram buckets. Requests are spread across
+// shards by name+labels so high request rates do not serialize on one global lock.
+const metricShards = 16
+
 // durationBuckets covers sub-millisecond platform work up to one-minute algorithm calls.
 var durationBuckets = []float64{
 	0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60,
@@ -42,21 +51,63 @@ type histogram struct {
 	count  uint64
 }
 
-// Metrics collects counters and histograms and renders them in Prometheus text format.
-type Metrics struct {
+// metricsShard holds one slice of counters and histograms behind its own mutex.
+type metricsShard struct {
 	mu         sync.Mutex
-	started    time.Time
 	counters   map[seriesKey]float64
 	histograms map[seriesKey]*histogram
 }
 
+// Metrics collects counters and histograms and renders them in Prometheus text format.
+type Metrics struct {
+	started time.Time
+
+	// Series-existence bookkeeping for the cardinality cap stays global.
+	mu          sync.Mutex
+	series      map[seriesKey]struct{}
+	seriesCount map[string]int
+
+	shards [metricShards]metricsShard
+}
+
 // New creates an empty metrics collector.
 func New() *Metrics {
-	return &Metrics{
-		started:    time.Now(),
-		counters:   map[seriesKey]float64{},
-		histograms: map[seriesKey]*histogram{},
+	m := &Metrics{
+		started:     time.Now(),
+		series:      map[seriesKey]struct{}{},
+		seriesCount: map[string]int{},
 	}
+	for i := range m.shards {
+		m.shards[i] = metricsShard{
+			counters:   map[seriesKey]float64{},
+			histograms: map[seriesKey]*histogram{},
+		}
+	}
+	return m
+}
+
+// shardIndex maps a name+labels pair onto a shard.
+func shardIndex(name, labels string) int {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(name))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(labels))
+	return int(h.Sum32() % metricShards)
+}
+
+// boundedLabelsLocked returns labels unchanged until the metric reaches its series cap, after
+// which a single overflow series is used. Callers must hold m.mu.
+func (m *Metrics) boundedLabelsLocked(name, labels string) string {
+	key := seriesKey{name, labels}
+	if _, ok := m.series[key]; ok {
+		return labels
+	}
+	if m.seriesCount[name] >= maxSeriesPerMetric {
+		return `overflow="true"`
+	}
+	m.series[key] = struct{}{}
+	m.seriesCount[name]++
+	return labels
 }
 
 // ObserveHTTP records one HTTP request by route template, method and status.
@@ -70,9 +121,20 @@ func (m *Metrics) ObserveHTTP(method, route string, status int, d time.Duration)
 		"status", strconv.Itoa(status),
 	)
 	m.mu.Lock()
-	m.counters[seriesKey{"awesome_http_requests_total", labels}]++
-	m.observeLocked("awesome_http_request_duration_seconds", labels, d)
+	labels = m.boundedLabelsLocked("awesome_http_requests_total", labels)
 	m.mu.Unlock()
+	sh := &m.shards[shardIndex("awesome_http_requests_total", labels)]
+	sh.mu.Lock()
+	sh.counters[seriesKey{"awesome_http_requests_total", labels}]++
+	sh.mu.Unlock()
+
+	m.mu.Lock()
+	labels = m.boundedLabelsLocked("awesome_http_request_duration_seconds", labels)
+	m.mu.Unlock()
+	sh = &m.shards[shardIndex("awesome_http_request_duration_seconds", labels)]
+	sh.mu.Lock()
+	m.observeLocked(sh.histograms, "awesome_http_request_duration_seconds", labels, d)
+	sh.mu.Unlock()
 }
 
 // ObserveInvokePhase records one phase of an algorithm invocation for a code/method pair.
@@ -82,8 +144,12 @@ func (m *Metrics) ObserveInvokePhase(code, method, phase string, d time.Duration
 	}
 	labels := encodeLabels("code", code, "method", method, "phase", phase)
 	m.mu.Lock()
-	m.observeLocked("awesome_invoke_phase_duration_seconds", labels, d)
+	labels = m.boundedLabelsLocked("awesome_invoke_phase_duration_seconds", labels)
 	m.mu.Unlock()
+	sh := &m.shards[shardIndex("awesome_invoke_phase_duration_seconds", labels)]
+	sh.mu.Lock()
+	m.observeLocked(sh.histograms, "awesome_invoke_phase_duration_seconds", labels, d)
+	sh.mu.Unlock()
 }
 
 // IncInvoke counts one invocation result. Status 0 means the call failed before reaching the algorithm.
@@ -93,31 +159,47 @@ func (m *Metrics) IncInvoke(code, method string, status int) {
 	}
 	labels := encodeLabels("code", code, "method", method, "status", strconv.Itoa(status))
 	m.mu.Lock()
-	m.counters[seriesKey{"awesome_invoke_total", labels}]++
+	labels = m.boundedLabelsLocked("awesome_invoke_total", labels)
 	m.mu.Unlock()
+	sh := &m.shards[shardIndex("awesome_invoke_total", labels)]
+	sh.mu.Lock()
+	sh.counters[seriesKey{"awesome_invoke_total", labels}]++
+	sh.mu.Unlock()
 }
 
 // Handler renders all metrics in Prometheus text exposition format.
 func (m *Metrics) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		m.mu.Lock()
-		defer m.mu.Unlock()
 
+		// Snapshot all shards in order; renders are rare (scrapes), so the merge cost is fine.
+		counters := map[seriesKey]float64{}
+		histograms := map[seriesKey]*histogram{}
+		for i := range m.shards {
+			sh := &m.shards[i]
+			sh.mu.Lock()
+			for k, v := range sh.counters {
+				counters[k] = v
+			}
+			for k, v := range sh.histograms {
+				histograms[k] = v
+			}
+			sh.mu.Unlock()
+		}
 		var b strings.Builder
 		m.writeRuntime(&b)
-		writeCounters(&b, m.counters)
-		writeHistograms(&b, m.histograms)
+		writeCounters(&b, counters)
+		writeHistograms(&b, histograms)
 		_, _ = w.Write([]byte(b.String()))
 	})
 }
 
-func (m *Metrics) observeLocked(name, labels string, d time.Duration) {
+func (m *Metrics) observeLocked(histograms map[seriesKey]*histogram, name, labels string, d time.Duration) {
 	k := seriesKey{name, labels}
-	h := m.histograms[k]
+	h := histograms[k]
 	if h == nil {
 		h = &histogram{counts: make([]uint64, len(durationBuckets))}
-		m.histograms[k] = h
+		histograms[k] = h
 	}
 	seconds := d.Seconds()
 	for i, bound := range durationBuckets {

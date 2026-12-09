@@ -12,14 +12,18 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
-	"awesomeProject/internal/domain/manifest"
-	"awesomeProject/pkg/logger"
+	"algorithm-platform/internal/domain/manifest"
+	"algorithm-platform/pkg/logger"
 )
 
 // orphanCleanupDelay gives stopped orphan processes time to release the staging directory.
 const orphanCleanupDelay = 500 * time.Millisecond
+
+// stagingDownloadConcurrency bounds how many version files are downloaded in parallel.
+const stagingDownloadConcurrency = 4
 
 // ensureStaged makes sure the instance is bound to a manifest and a local staging directory (idempotent).
 func (m *Manager) ensureStaged(ctx context.Context, inst *AlgoInstance) error {
@@ -68,35 +72,57 @@ func (m *Manager) ensureStaged(ctx context.Context, inst *AlgoInstance) error {
 		if len(files) == 0 {
 			return fmt.Errorf("released version has no files")
 		}
-		downloaded = make([]string, 0, len(files))
-		for _, f := range files {
-			rc, derr := m.opts.Downloader.Download(ctx, f.Key)
-			if derr != nil {
-				return fmt.Errorf("download file %s failed: %w", f.Key, derr)
-			}
-			rel, rerr := sanitizeRel(f.RelPath)
-			if rerr != nil {
-				rc.Close()
-				return rerr
-			}
-			dest := filepath.Join(staging, rel)
-			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-				rc.Close()
-				return fmt.Errorf("create subdirectory failed: %w", err)
-			}
-			out, werr := os.Create(dest)
-			if werr != nil {
-				rc.Close()
-				return fmt.Errorf("create file %s failed: %w", dest, werr)
-			}
-			if _, cerr := io.Copy(out, rc); cerr != nil {
-				out.Close()
-				rc.Close()
-				return fmt.Errorf("write %s failed: %w", dest, cerr)
-			}
-			out.Close()
-			rc.Close()
-			downloaded = append(downloaded, rel)
+		// Download in parallel with bounded concurrency: staging a multi-file algorithm is
+		// dominated by object storage round trips, so this cuts first-launch time significantly.
+		downloaded = make([]string, len(files))
+		sem := make(chan struct{}, stagingDownloadConcurrency)
+		errCh := make(chan error, len(files))
+		var wg sync.WaitGroup
+		for i := range files {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				f := files[idx]
+				rc, derr := m.opts.Downloader.Download(ctx, f.Key)
+				if derr != nil {
+					errCh <- fmt.Errorf("download file %s failed: %w", f.Key, derr)
+					return
+				}
+				defer rc.Close()
+				rel, rerr := sanitizeRel(f.RelPath)
+				if rerr != nil {
+					errCh <- rerr
+					return
+				}
+				dest := filepath.Join(staging, rel)
+				if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+					errCh <- fmt.Errorf("create subdirectory failed: %w", err)
+					return
+				}
+				out, werr := os.Create(dest)
+				if werr != nil {
+					errCh <- fmt.Errorf("create file %s failed: %w", dest, werr)
+					return
+				}
+				if _, cerr := io.Copy(out, rc); cerr != nil {
+					_ = out.Close()
+					errCh <- fmt.Errorf("write %s failed: %w", dest, cerr)
+					return
+				}
+				if cerr := out.Close(); cerr != nil {
+					errCh <- fmt.Errorf("close %s failed: %w", dest, cerr)
+					return
+				}
+				downloaded[idx] = rel
+			}(i)
+		}
+		wg.Wait()
+		select {
+		case derr := <-errCh:
+			return fmt.Errorf("download version files failed: %w", derr)
+		default:
 		}
 		if err := writeMarker(staging, versionID); err != nil {
 			return fmt.Errorf("write staging marker failed: %w", err)
@@ -417,7 +443,8 @@ func (m *Manager) cleanupOldStaging(code, current string) {
 	}
 	current = filepath.Clean(current)
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !e.IsDir() || e.Name() == "logs" {
+			// The "logs" directory holds per-instance logs and must survive staging cleanup.
 			continue
 		}
 		dir := filepath.Join(base, e.Name())

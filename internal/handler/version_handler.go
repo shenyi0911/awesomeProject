@@ -7,45 +7,22 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"awesomeProject/internal/app"
-	"awesomeProject/internal/domain/do/request"
-	"awesomeProject/internal/domain/service"
-	"awesomeProject/pkg/logger"
-	"awesomeProject/pkg/response"
-	"awesomeProject/pkg/utils"
+	"algorithm-platform/internal/domain/do/request"
+	"algorithm-platform/internal/domain/service"
+	"algorithm-platform/internal/paging"
+	"algorithm-platform/pkg/logger"
+	"algorithm-platform/pkg/response"
 )
 
 // VersionHandler handles version management.
 type VersionHandler struct {
 	svc          service.VersionService
-	pub          app.VersionApp
 	maxFileBytes int64
 }
 
 // NewVersionHandler creates the version handler. maxFileBytes <= 0 disables the per-file limit.
-func NewVersionHandler(svc service.VersionService, pub app.VersionApp, maxFileBytes int64) *VersionHandler {
-	return &VersionHandler{svc: svc, pub: pub, maxFileBytes: maxFileBytes}
-}
-
-// RegisterRoutes registers the routes.
-func (h *VersionHandler) RegisterRoutes(rg *gin.RouterGroup) {
-	group := rg.Group("/versions")
-	{
-		group.POST("", h.Create)
-		group.PUT("/:id", h.Update)
-		group.GET("/:id", h.GetByID)
-		group.GET("", h.List)
-		// Status transitions: publish/archive need runtime coordination and are orchestrated by the application layer.
-		group.POST("/:id/publish", h.Publish)
-		group.POST("/:id/archive", h.Archive)
-		// Change logs.
-		group.GET("/:id/changelog", h.ListChangeLog)
-		// Version files (each version owns an independent set).
-		group.POST("/:id/files", h.UploadFile)
-		group.GET("/:id/files/url", h.GetFileURL)
-		group.GET("/:id/files/batch", h.DownloadBatch)
-		group.DELETE("/:id/files", h.DeleteFile)
-	}
+func NewVersionHandler(svc service.VersionService, maxFileBytes int64) *VersionHandler {
+	return &VersionHandler{svc: svc, maxFileBytes: maxFileBytes}
 }
 
 // Create creates a version; the version number is auto-generated when empty.
@@ -99,23 +76,28 @@ func (h *VersionHandler) List(c *gin.Context) {
 		response.Error(c, response.CodeBadRequest, err.Error())
 		return
 	}
-	req.Limit, req.Offset = utils.NormalizePaging(req.Limit, req.Offset)
+	req.Limit, req.Offset = paging.Normalize(req.Limit, req.Offset)
 	list, total, err := h.svc.List(c.Request.Context(), req)
 	if err != nil {
 		respondError(c, err)
 		return
 	}
-	response.Success(c, gin.H{
+	data := gin.H{
 		"list":   list,
 		"total":  total,
 		"limit":  req.Limit,
 		"offset": req.Offset,
-	})
+	}
+	if len(list) > 0 {
+		// Keyset cursor for the next page; pass it back as afterId to skip deep offsets.
+		data["nextId"] = list[len(list)-1].ID
+	}
+	response.Success(c, data)
 }
 
 // Publish publishes a version and launches the algorithm; a failed launch rolls back the publish state.
 func (h *VersionHandler) Publish(c *gin.Context) {
-	version, err := h.pub.Publish(c.Request.Context(), c.Param("id"), operatorOf(c))
+	version, err := h.svc.Publish(c.Request.Context(), c.Param("id"), operatorOf(c))
 	if err != nil {
 		respondError(c, err)
 		return
@@ -125,7 +107,7 @@ func (h *VersionHandler) Publish(c *gin.Context) {
 
 // Archive archives a version (logical delete).
 func (h *VersionHandler) Archive(c *gin.Context) {
-	version, err := h.pub.Archive(c.Request.Context(), c.Param("id"), operatorOf(c))
+	version, err := h.svc.Archive(c.Request.Context(), c.Param("id"), operatorOf(c))
 	if err != nil {
 		respondError(c, err)
 		return
@@ -136,20 +118,25 @@ func (h *VersionHandler) Archive(c *gin.Context) {
 // ListChangeLog returns change logs, newest first, with pagination.
 func (h *VersionHandler) ListChangeLog(c *gin.Context) {
 	var req struct {
-		Limit  int `form:"limit,default=20"`
-		Offset int `form:"offset,default=0"`
+		Limit   int    `form:"limit,default=20"`
+		Offset  int    `form:"offset,default=0"`
+		AfterID string `form:"afterId"`
 	}
 	if err := c.ShouldBindQuery(&req); err != nil {
 		response.Error(c, response.CodeBadRequest, err.Error())
 		return
 	}
-	req.Limit, req.Offset = utils.NormalizePaging(req.Limit, req.Offset)
-	logs, total, err := h.svc.ListChangeLog(c.Request.Context(), c.Param("id"), req.Limit, req.Offset)
+	req.Limit, req.Offset = paging.Normalize(req.Limit, req.Offset)
+	logs, total, err := h.svc.ListChangeLog(c.Request.Context(), c.Param("id"), req.Limit, req.Offset, req.AfterID)
 	if err != nil {
 		respondError(c, err)
 		return
 	}
-	response.Success(c, gin.H{"list": logs, "total": total, "limit": req.Limit, "offset": req.Offset})
+	data := gin.H{"list": logs, "total": total, "limit": req.Limit, "offset": req.Offset}
+	if len(logs) > 0 {
+		data["nextId"] = logs[len(logs)-1].ID
+	}
+	response.Success(c, data)
 }
 
 // UploadFile uploads version files from the multipart "file" field. Multiple file fields are uploaded

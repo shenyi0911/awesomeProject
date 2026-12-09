@@ -54,14 +54,6 @@ func Error(c *gin.Context, code Code, message string) {
 	})
 }
 
-func ErrorWithData(c *gin.Context, code Code, message string, data interface{}) {
-	c.JSON(httpStatusOf(code), Response{
-		Code:    code,
-		Message: message,
-		Data:    data,
-	})
-}
-
 func httpStatusOf(code Code) int {
 	switch code {
 	case CodeBadRequest:

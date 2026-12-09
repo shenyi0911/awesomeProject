@@ -3,8 +3,8 @@ package handler
 import (
 	"github.com/gin-gonic/gin"
 
-	"awesomeProject/internal/domain/service"
-	"awesomeProject/pkg/response"
+	"algorithm-platform/internal/domain/service"
+	"algorithm-platform/pkg/response"
 )
 
 // InfoHandler handles information queries.
@@ -15,15 +15,6 @@ type InfoHandler struct {
 // NewInfoHandler creates the information query handler.
 func NewInfoHandler(svc service.InfoService) *InfoHandler {
 	return &InfoHandler{svc: svc}
-}
-
-// RegisterRoutes registers the routes.
-func (h *InfoHandler) RegisterRoutes(rg *gin.RouterGroup) {
-	group := rg.Group("/info")
-	{
-		group.GET("/algorithms/:id", h.GetAlgorithmInfo)
-		group.GET("/dashboard", h.GetDashboardStats)
-	}
 }
 
 // GetAlgorithmInfo returns aggregated information for an algorithm.

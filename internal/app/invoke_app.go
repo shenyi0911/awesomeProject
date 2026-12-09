@@ -1,20 +1,22 @@
+// Package app is the application layer. It hosts business orchestration that spans domains and
+// infrastructure (invoke -> session -> forward). Handlers only handle protocol conversion and no
+// longer depend on runtime implementations.
 package app
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
 
-	"awesomeProject/internal/domain/do/entity"
-	"awesomeProject/internal/domain/errs"
-	"awesomeProject/internal/domain/manifest"
-	"awesomeProject/internal/domain/port"
-	"awesomeProject/internal/domain/service"
-	platformmetrics "awesomeProject/internal/metrics"
-	"awesomeProject/pkg/reqctx"
+	"algorithm-platform/internal/domain/do/entity"
+	"algorithm-platform/internal/domain/errs"
+	"algorithm-platform/internal/domain/manifest"
+	"algorithm-platform/internal/domain/port"
+	"algorithm-platform/internal/domain/service"
+	platformmetrics "algorithm-platform/internal/metrics"
+	"algorithm-platform/pkg/reqctx"
 )
 
 // InvokeResult is the result of one algorithm invocation (body, status code, session ID).
@@ -32,16 +34,30 @@ type InvokeApp interface {
 }
 
 type invokeApp struct {
-	rt      port.Runtime
-	algoSvc service.AlgorithmService
-	sessSvc service.SessionService
-	meta    *metaCache
-	metrics *platformmetrics.Metrics
+	rt       port.Runtime
+	algoSvc  service.AlgorithmService
+	sessSvc  service.SessionService
+	meta     *metaCache
+	metrics  *platformmetrics.Metrics
+	locks    *keyedMutex
+	lockWait time.Duration
 }
 
-// NewInvokeApp creates the invocation orchestration service.
-func NewInvokeApp(rt port.Runtime, algoSvc service.AlgorithmService, sessSvc service.SessionService, metaCacheTTL time.Duration, m *platformmetrics.Metrics) *invokeApp {
-	return &invokeApp{rt: rt, algoSvc: algoSvc, sessSvc: sessSvc, meta: newMetaCache(metaCacheTTL), metrics: m}
+// NewInvokeApp creates the invocation orchestration service. sessionLockWait bounds how long a
+// request waits for the same stateful session; <=0 falls back to 30s.
+func NewInvokeApp(rt port.Runtime, algoSvc service.AlgorithmService, sessSvc service.SessionService, metaCacheTTL, sessionLockWait time.Duration, m *platformmetrics.Metrics) *invokeApp {
+	if sessionLockWait <= 0 {
+		sessionLockWait = 30 * time.Second
+	}
+	return &invokeApp{
+		rt:       rt,
+		algoSvc:  algoSvc,
+		sessSvc:  sessSvc,
+		meta:     newMetaCache(metaCacheTTL),
+		metrics:  m,
+		locks:    newKeyedMutex(),
+		lockWait: sessionLockWait,
+	}
 }
 
 func (a *invokeApp) Invoke(ctx context.Context, code, method string, body []byte, sessionID string) (*InvokeResult, error) {
@@ -85,6 +101,21 @@ func (a *invokeApp) Invoke(ctx context.Context, code, method string, body []byte
 		if err != nil {
 			return nil, mapSessionError(err)
 		}
+	}
+
+	// Stateful algorithms keep their state inside the algorithm process, so overlapping requests
+	// that share a session can race. Serialize them: one session runs one call at a time.
+	if sess != nil {
+		lockCtx, cancelLock := context.WithTimeout(ctx, a.lockWait)
+		release, lerr := a.locks.acquire(lockCtx, sess.SessionID)
+		cancelLock()
+		if lerr != nil {
+			if ctx.Err() != nil {
+				return nil, errs.Wrap(errs.KindUnavailable, ctx.Err(), "request canceled while waiting for the session")
+			}
+			return nil, errs.New(errs.KindTooMany, "session is busy processing another request; retry later")
+		}
+		defer release()
 	}
 
 	hdr := http.Header{}
@@ -211,50 +242,65 @@ func mapSessionError(err error) error {
 	}
 }
 
-// withSession injects sessionId into the top level of the algorithm response envelope.
-// UseNumber preserves numeric literals, avoiding precision loss in float64 round trips.
+// withSession injects sessionId into the top level of the algorithm response envelope. Nested
+// values stay json.RawMessage, so a large algorithm payload is spliced instead of being fully
+// decoded and re-encoded; numeric literals are preserved byte-for-byte.
 func withSession(body []byte, sessionID string) []byte {
-	env, ok := decodeObject(body)
+	env, ok := decodeRawObject(body)
 	if !ok {
 		return body
 	}
-	env["sessionId"] = sessionID
-	return encodeObject(env, body)
+	sessRaw, err := json.Marshal(sessionID)
+	if err != nil {
+		return body
+	}
+	env["sessionId"] = sessRaw
+	return encodeRawObject(env, body)
 }
 
 // enrichAlgorithmMeta overrides the algorithm metadata block in the response with platform values.
 func enrichAlgorithmMeta(body []byte, code, name string, info port.InstanceInfo) []byte {
-	env, ok := decodeObject(body)
+	env, ok := decodeRawObject(body)
 	if !ok {
 		return body
 	}
-	data, ok := env["data"].(map[string]interface{})
+	dataRaw, ok := env["data"]
+	if !ok {
+		return body
+	}
+	data, ok := decodeRawObject(dataRaw)
 	if !ok {
 		return body
 	}
 	if name == "" {
 		name = code
 	}
-	data["algorithm"] = map[string]interface{}{
-		"code":      code,
-		"name":      name,
-		"version":   info.Version,
-		"versionId": info.VersionID,
+	metaRaw, err := json.Marshal(struct {
+		Code      string `json:"code"`
+		Name      string `json:"name"`
+		Version   string `json:"version"`
+		VersionID string `json:"versionId"`
+	}{code, name, info.Version, info.VersionID})
+	if err != nil {
+		return body
 	}
-	return encodeObject(env, body)
+	data["algorithm"] = metaRaw
+	env["data"] = encodeRawObject(data, dataRaw)
+	return encodeRawObject(env, body)
 }
 
-func decodeObject(body []byte) (map[string]interface{}, bool) {
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var env map[string]interface{}
-	if err := dec.Decode(&env); err != nil {
+// decodeRawObject decodes only the top-level object structure, keeping every value as raw JSON.
+// A nil map (JSON null) is rejected so callers never write into a nil map.
+func decodeRawObject(body []byte) (map[string]json.RawMessage, bool) {
+	var env map[string]json.RawMessage
+	if err := json.Unmarshal(body, &env); err != nil || env == nil {
 		return nil, false
 	}
 	return env, true
 }
 
-func encodeObject(env map[string]interface{}, fallback []byte) []byte {
+// encodeRawObject re-encodes the top-level envelope, emitting raw values verbatim.
+func encodeRawObject(env map[string]json.RawMessage, fallback []byte) []byte {
 	out, err := json.Marshal(env)
 	if err != nil {
 		return fallback

@@ -7,8 +7,8 @@ import (
 	"context"
 	"time"
 
-	"awesomeProject/internal/domain/do/entity"
-	"awesomeProject/internal/domain/do/request"
+	"algorithm-platform/internal/domain/do/entity"
+	"algorithm-platform/internal/domain/do/request"
 )
 
 // AlgorithmRepository is the port for algorithm persistence.
@@ -57,7 +57,7 @@ type VersionRepository interface {
 	CountStatusByAlgorithm(ctx context.Context, algorithmID string) (map[string]int, error)
 	GlobalStatusCounts(ctx context.Context) (map[string]int, error)
 	CreateChangeLog(ctx context.Context, log *entity.VersionChangeLog) error
-	ListChangeLog(ctx context.Context, versionID string, limit, offset int) ([]entity.VersionChangeLog, int, error)
+	ListChangeLog(ctx context.Context, versionID string, limit, offset int, afterID string) ([]entity.VersionChangeLog, int, error)
 	DeleteChangeLogs(ctx context.Context, versionID string) error
 }
 

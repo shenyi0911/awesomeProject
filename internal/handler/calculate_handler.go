@@ -7,8 +7,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"awesomeProject/internal/app"
-	"awesomeProject/pkg/response"
+	"algorithm-platform/internal/app"
+	"algorithm-platform/pkg/response"
 )
 
 // invokeNamePattern restricts code/method path segments to safe URL characters (dots allowed for versioned method names).
@@ -29,13 +29,6 @@ type CalculateHandler struct {
 // NewCalculateHandler creates the execution-layer handler.
 func NewCalculateHandler(inv app.InvokeApp) *CalculateHandler {
 	return &CalculateHandler{inv: inv}
-}
-
-// RegisterRoutes registers the routes (rg is the /api/v1 group).
-func (h *CalculateHandler) RegisterRoutes(rg *gin.RouterGroup) {
-	rg.POST("/:code/:method", h.InvokeGeneric)
-	rg.GET("/:code/metadata", h.Metadata) // Algorithm self-description (callers discover method names and units from it).
-	rg.GET("/:code/contract", h.Contract) // Platform-side structured method contract.
 }
 
 // InvokeGeneric forwards /api/v1/{code}/{method} to Dapr invoke {code}/method/{method}.
@@ -78,7 +71,12 @@ func (h *CalculateHandler) InvokeGeneric(c *gin.Context) {
 
 // Metadata proxies the algorithm's self-description endpoint.
 func (h *CalculateHandler) Metadata(c *gin.Context) {
-	body, status, err := h.inv.Metadata(c.Request.Context(), c.Param("code"))
+	code := c.Param("code")
+	if !validInvokeName(code) {
+		response.Error(c, response.CodeBadRequest, "invalid algorithm code")
+		return
+	}
+	body, status, err := h.inv.Metadata(c.Request.Context(), code)
 	if err != nil {
 		respondError(c, err)
 		return
@@ -88,7 +86,12 @@ func (h *CalculateHandler) Metadata(c *gin.Context) {
 
 // Contract returns the platform-side structured method contract (algorithm-agnostic, no process needed).
 func (h *CalculateHandler) Contract(c *gin.Context) {
-	methods, err := h.inv.Contract(c.Request.Context(), c.Param("code"))
+	code := c.Param("code")
+	if !validInvokeName(code) {
+		response.Error(c, response.CodeBadRequest, "invalid algorithm code")
+		return
+	}
+	methods, err := h.inv.Contract(c.Request.Context(), code)
 	if err != nil {
 		respondError(c, err)
 		return

@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"awesomeProject/internal/domain/port"
+	"algorithm-platform/internal/domain/port"
 )
 
 // s3FileStorage implements file storage on an S3-compatible object store (currently RustFS;
@@ -95,7 +95,7 @@ func (s *s3FileStorage) Upload(ctx context.Context, key string, reader io.Reader
 }
 
 func (s *s3FileStorage) Download(ctx context.Context, key string) (io.ReadCloser, error) {
-	resp, err := s.do(ctx, http.MethodGet, key, nil, "", nil, 0, emptyPayloadHash)
+	resp, err := s.doRetry(ctx, http.MethodGet, key, 2)
 	if err != nil {
 		return nil, fmt.Errorf("s3 get object failed: %w", err)
 	}
@@ -110,7 +110,7 @@ func (s *s3FileStorage) Download(ctx context.Context, key string) (io.ReadCloser
 }
 
 func (s *s3FileStorage) Delete(ctx context.Context, key string) error {
-	resp, err := s.do(ctx, http.MethodDelete, key, nil, "", nil, 0, emptyPayloadHash)
+	resp, err := s.doRetry(ctx, http.MethodDelete, key, 1)
 	if err != nil {
 		return fmt.Errorf("s3 remove object failed: %w", err)
 	}
@@ -179,7 +179,7 @@ func (s *s3FileStorage) Health(ctx context.Context) error {
 
 // bucketExists reports whether the bucket is present; a 404 means "not found" rather than an error.
 func (s *s3FileStorage) bucketExists(ctx context.Context) (bool, error) {
-	resp, err := s.do(ctx, http.MethodHead, "", nil, "", nil, 0, emptyPayloadHash)
+	resp, err := s.doRetry(ctx, http.MethodHead, "", 2)
 	if err != nil {
 		return false, fmt.Errorf("check bucket %s failed: %w", s.bucket, err)
 	}
@@ -205,6 +205,35 @@ func (s *s3FileStorage) makeBucket(ctx context.Context) error {
 	}
 	resp.Body.Close()
 	return nil
+}
+
+// doRetry wraps do with bounded retries for idempotent, body-less requests. Only network errors
+// and 5xx responses are retried, with a small backoff. Streaming uploads stay single-shot because
+// their bodies cannot be replayed safely.
+func (s *s3FileStorage) doRetry(ctx context.Context, method, key string, retries int) (*http.Response, error) {
+	var lastErr error
+	for attempt := 0; attempt <= retries; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Duration(attempt) * 200 * time.Millisecond):
+			}
+		}
+		resp, err := s.do(ctx, method, key, nil, "", nil, 0, emptyPayloadHash)
+		if err == nil && resp.StatusCode < 500 {
+			return resp, nil
+		}
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if err != nil {
+			lastErr = err
+		} else {
+			lastErr = fmt.Errorf("retryable http status %d", resp.StatusCode)
+		}
+	}
+	return nil, lastErr
 }
 
 // do sends a SigV4-signed request to the object store. An empty key addresses the bucket itself.

@@ -1,10 +1,12 @@
-package config
+package config_test
 
 import (
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"algorithm-platform/internal/config"
 )
 
 func writeConfig(t *testing.T, content string) string {
@@ -37,7 +39,7 @@ fileStorage:
     secretKey: "${AWESOME_TEST_SECRET_KEY}"
 `)
 
-	cfg, err := Load(path)
+	cfg, err := config.Load(path)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -99,7 +101,7 @@ fileStorage:
     secretKey: "sk"
 `)
 
-	cfg, err := Load(path)
+	cfg, err := config.Load(path)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -129,7 +131,7 @@ fileStorage:
 			content: `
 repository:
   sql:
-    driver: mysql
+    driver: oracle
     dsn: "postgres://localhost/test"
 fileStorage:
   s3:
@@ -180,7 +182,7 @@ fileStorage:
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := Load(writeConfig(t, tc.content)); err == nil {
+			if _, err := config.Load(writeConfig(t, tc.content)); err == nil {
 				t.Fatal("expected a validation error")
 			}
 		})
@@ -188,7 +190,7 @@ fileStorage:
 }
 
 func TestLoadMissingFile(t *testing.T) {
-	if _, err := Load(filepath.Join(t.TempDir(), "absent.yaml")); err == nil {
+	if _, err := config.Load(filepath.Join(t.TempDir(), "absent.yaml")); err == nil {
 		t.Fatal("expected an error for a missing config file")
 	}
 }
@@ -205,7 +207,7 @@ fileStorage:
     accessKey: "ak"
     secretKey: "sk"
 `
-	if _, err := Load(writeConfig(t, content)); err == nil {
+	if _, err := config.Load(writeConfig(t, content)); err == nil {
 		t.Fatal("expected an error for an unknown configuration field")
 	}
 }

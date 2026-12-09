@@ -1,4 +1,4 @@
-package router
+package router_test
 
 import (
 	"context"
@@ -11,16 +11,17 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"awesomeProject/internal/handler"
-	platformmetrics "awesomeProject/internal/metrics"
-	"awesomeProject/pkg/response"
+	"algorithm-platform/internal/handler"
+	platformmetrics "algorithm-platform/internal/metrics"
+	"algorithm-platform/internal/router"
+	"algorithm-platform/pkg/response"
 )
 
 func newTestEngine(readiness func(context.Context) error) *gin.Engine {
 	gin.SetMode(gin.TestMode)
-	return New(&Dependencies{
+	return router.New(&router.Dependencies{
 		AlgorithmHandler: handler.NewAlgorithmHandler(nil),
-		VersionHandler:   handler.NewVersionHandler(nil, nil, 0),
+		VersionHandler:   handler.NewVersionHandler(nil, 0),
 		InfoHandler:      handler.NewInfoHandler(nil),
 		Readiness:        readiness,
 	})
@@ -58,9 +59,9 @@ func TestReadyFails(t *testing.T) {
 
 func TestMetricsEndpoint(t *testing.T) {
 	m := platformmetrics.New()
-	r := New(&Dependencies{
+	r := router.New(&router.Dependencies{
 		AlgorithmHandler: handler.NewAlgorithmHandler(nil),
-		VersionHandler:   handler.NewVersionHandler(nil, nil, 0),
+		VersionHandler:   handler.NewVersionHandler(nil, 0),
 		InfoHandler:      handler.NewInfoHandler(nil),
 		Metrics:          m,
 	})

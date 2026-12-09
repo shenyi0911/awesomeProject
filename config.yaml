@@ -11,9 +11,15 @@ server:
   maxUploadBodyBytes: 1073741824 # 1 GiB，multipart 上传上限
   maxFileBytes: 268435456        # 256 MiB，单个文件上限
   maxMultipartMemoryBytes: 8388608 # 8 MiB，multipart 内存缓冲阈值，超出写临时文件
-  # 跨域白名单；留空或 ["*"] 表示允许所有来源
-  corsAllowOrigins:
-    - "*"
+  # 每客户端 IP 令牌桶限流；enabled=false 时不生效，release 环境建议启用
+  rateLimit:
+    enabled: false
+    perSecond: 20                  # 平均速率（令牌/秒）
+    burst: 40                      # 突发容量
+  # 跨域白名单；留空表示不启用跨域。需要时再显式放开，例如 ["*"] 允许所有来源
+  corsAllowOrigins: []
+  # 反向代理白名单：仅信任这些代理地址携带的 X-Forwarded-For；留空表示不信任任何代理
+  trustedProxies: []
 
 log:
   level: ${LOG_LEVEL:-info}
@@ -29,6 +35,8 @@ repository:
     maxIdleConns: 5
     connMaxLifetime: 30m
     connMaxIdleTime: 5m
+    # 启动时自动建表/补索引；生产建议改为 false，使用 goose/atlas 等迁移工具管理 schema
+    autoMigrate: true
 
 # 文件存储：S3 兼容对象存储（当前后端 RustFS，可平滑替换为任意 S3 服务）
 fileStorage:
@@ -47,6 +55,7 @@ runtime:
   releaseCheck: true
   releaseCacheTTL: 30s
   invokeTimeout: 60s
+  maxResponseBytes: 33554432           # 32 MiB，单次算法响应体上限，超出返回 502
   maxRestarts: 3                       # 进程异常退出后的自动重启上限（0=不重启）
 
 # 会话管理（有状态算法）
@@ -55,8 +64,10 @@ session:
   gcInterval: 5m
   maxPerAlgorithm: 0                   # 0=不限制单算法活跃会话数
   statefulCacheTTL: 30s
+  touchInterval: 15s                   # 会话续期降频：同一会话最多每 15s 写库一次，降低 DB 写放大
+  lockWait: 30s                        # 同一有状态会话的调用串行化，等待上限；超时返回 429
 
-# 鉴权：token 非空时要求 Authorization: Bearer <token>；留空则不启用（仅内网/开发）
+# 鉴权：token 非空时要求 Authorization: Bearer <token>；release 模式必须配置，debug/test 可留空
 # operator 非空时作为已鉴权请求的审计操作人，优先于 query/form 中的 operator 参数
 auth:
   token: ${API_TOKEN:-}

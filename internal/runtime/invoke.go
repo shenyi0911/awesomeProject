@@ -11,6 +11,9 @@ import (
 	"time"
 )
 
+// defaultMaxResponseBytes caps an algorithm response when Options.MaxResponseBytes is unset.
+const defaultMaxResponseBytes = 32 << 20
+
 // daprMethodPattern prevents path/query injection into the Dapr invoke URL.
 var daprMethodPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
@@ -64,9 +67,18 @@ func (m *Manager) Invoke(ctx context.Context, code, daprMethod, httpMethod strin
 		return nil, http.StatusBadGateway, err
 	}
 	defer resp.Body.Close()
-	b, readErr := io.ReadAll(resp.Body)
+	maxResp := m.opts.MaxResponseBytes
+	if maxResp <= 0 {
+		maxResp = defaultMaxResponseBytes
+	}
+	// Read at most one byte beyond the limit so an oversized response is detected without
+	// buffering the whole body.
+	b, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
 	if readErr != nil {
 		return nil, http.StatusBadGateway, readErr
+	}
+	if int64(len(b)) > maxResp {
+		return nil, http.StatusBadGateway, fmt.Errorf("algorithm response exceeds the %d byte limit", maxResp)
 	}
 	return b, resp.StatusCode, nil
 }

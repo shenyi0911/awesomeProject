@@ -5,7 +5,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	platformmetrics "awesomeProject/internal/metrics"
+	platformmetrics "algorithm-platform/internal/metrics"
 )
 
 // Metrics records per-route HTTP latency and status for Prometheus.

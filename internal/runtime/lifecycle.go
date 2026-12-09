@@ -3,14 +3,17 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"awesomeProject/pkg/logger"
+	"algorithm-platform/pkg/logger"
 )
 
 // Runtime timing constants kept in one place instead of scattered magic numbers.
@@ -23,6 +26,9 @@ const (
 	releaseCheckTimeout  = 5 * time.Second        // Timeout for the detached release-status query.
 	healthProbeTimeout   = 5 * time.Second        // Per-probe timeout so a silent endpoint cannot block launch forever.
 )
+
+// instanceLogKeep bounds how many per-instance log files are retained on disk.
+const instanceLogKeep = 10
 
 // launch starts one algorithm instance and waits until it is ready, downloading the released
 // version files from object storage first.
@@ -38,7 +44,7 @@ func (m *Manager) launch(ctx context.Context, inst *AlgoInstance) error {
 	if mfst == nil {
 		return fmt.Errorf("algorithm %s has no launch contract bound", inst.Code)
 	}
-	if !isPortFree(appPort) {
+	if !waitPortFree(appPort, 10*time.Second) {
 		return fmt.Errorf("listen port %d of algorithm %s is already in use; check for port conflicts", appPort, inst.Code)
 	}
 
@@ -78,10 +84,19 @@ func (m *Manager) launch(ctx context.Context, inst *AlgoInstance) error {
 	return nil
 }
 
-// launchGuarded launches asynchronously with a re-entry guard held by the background goroutine
-// until the launch finishes. The goroutine is tracked so shutdown can wait for it.
-func (m *Manager) launchGuarded(inst *AlgoInstance) {
-	m.trackLaunch(func() { m.launchIfIdle(inst) })
+// waitPortFree waits for a port to become free, giving a just-reclaimed process time to release
+// it before the next launch binds the same port.
+func waitPortFree(port int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if isPortFree(port) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // launchWithRetry retries a startup launch with exponential backoff, so a transient download or
@@ -92,8 +107,10 @@ func (m *Manager) launchWithRetry(ctx context.Context, inst *AlgoInstance) {
 			return
 		}
 		if inst.launching.CompareAndSwap(false, true) {
-			err := m.launch(ctx, inst)
-			inst.launching.Store(false)
+			err := func() error {
+				defer inst.launching.Store(false)
+				return m.launch(ctx, inst)
+			}()
 			if err == nil {
 				return
 			}
@@ -109,37 +126,23 @@ func (m *Manager) launchWithRetry(ctx context.Context, inst *AlgoInstance) {
 	logger.Error("launch retries exhausted", "code", inst.Code, "attempts", startupLaunchAttempts)
 }
 
-// launchIfIdle launches synchronously when the instance is not healthy and no launch is in flight.
-// The launching flag stays set for the whole launch, so concurrent callers skip instead of stacking up.
-func (m *Manager) launchIfIdle(inst *AlgoInstance) {
-	if inst.healthy.Load() {
-		return
-	}
-	if !inst.launching.CompareAndSwap(false, true) {
-		return
-	}
-	defer inst.launching.Store(false)
-	if inst.healthy.Load() {
-		return
-	}
-	ctx := m.rootCtx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := m.launch(ctx, inst); err != nil {
-		logger.Warn("background launch failed", "code", inst.Code, "error", err)
-	}
-}
-
 // Launch is triggered by the publish action: registers and synchronously launches code, blocking
-// until it is ready or the launch times out.
+// until it is ready or the launch times out. When a healthy instance is already running, Launch
+// verifies that it still serves the currently released version; publishing a new version reclaims
+// the stale process first and then starts the newly released one.
 func (m *Manager) Launch(ctx context.Context, code string) error {
 	inst, err := m.registerCode(ctx, code)
 	if err != nil {
 		return fmt.Errorf("register algorithm %s failed: %w", code, err)
 	}
-	if inst.healthy.Load() {
+	if inst.healthy.Load() && m.runningCurrentVersion(ctx, inst) {
 		return nil
+	}
+	if inst.healthy.Load() {
+		// The released version changed while the previous process was still running: reclaim it
+		// so the launch below stages and starts the newly released version.
+		logger.Info("released version changed; reclaiming stale process before relaunch", "code", code)
+		m.kill(inst)
 	}
 	// Wait up to launchInProgressWait for a launch that may already be in progress.
 	deadline := time.Now().Add(launchInProgressWait)
@@ -157,6 +160,27 @@ func (m *Manager) Launch(ctx context.Context, code string) error {
 	}
 	defer inst.launching.Store(false)
 	return m.launch(ctx, inst)
+}
+
+// runningCurrentVersion reports whether a healthy instance still serves the currently released
+// version. It returns true when the version cannot be resolved, so a lookup failure never tears
+// down a healthy process.
+func (m *Manager) runningCurrentVersion(ctx context.Context, inst *AlgoInstance) bool {
+	inst.mu.Lock()
+	versionID := inst.versionID
+	inst.mu.Unlock()
+	if versionID == "" {
+		return true
+	}
+	if m.opts.Resolver == nil {
+		return true
+	}
+	latestID, _, status, err := m.opts.Resolver.LatestReleasedVersion(ctx, inst.Code)
+	if err != nil || status != statusReleased {
+		logger.Warn("cannot verify running version against the released version; keeping the process", "code", inst.Code, "error", err)
+		return true
+	}
+	return latestID == versionID
 }
 
 // MaybeKill is triggered by the archive action: reclaims the process only when the algorithm has no
@@ -202,13 +226,16 @@ func (m *Manager) kill(inst *AlgoInstance) {
 	inst.versionID = ""
 	inst.stagingDir = ""
 	proxy := inst.proxy
+	proxyPort := inst.proxyPort
 	inst.proxy = nil
+	inst.proxyPort = 0
 	inst.mu.Unlock()
 
 	killProcessTree(cmd)
 	if proxy != nil {
 		_ = proxy.Close()
 	}
+	m.releasePorts(proxyPort)
 	if staging != "" {
 		if err := os.RemoveAll(staging); err != nil {
 			logger.Warn("clean staging directory failed", "dir", staging, "error", err)
@@ -226,13 +253,16 @@ func (m *Manager) killProcess(inst *AlgoInstance) {
 	cmd := inst.cmd
 	inst.cmd = nil
 	proxy := inst.proxy
+	proxyPort := inst.proxyPort
 	inst.proxy = nil
+	inst.proxyPort = 0
 	inst.healthy.Store(false)
 	inst.mu.Unlock()
 	killProcessTree(cmd)
 	if proxy != nil {
 		_ = proxy.Close()
 	}
+	m.releasePorts(proxyPort)
 }
 
 // isReleased reports whether the algorithm's latest version is released.
@@ -287,18 +317,13 @@ func (m *Manager) startInstance(inst *AlgoInstance) (<-chan struct{}, error) {
 	if len(parts) == 0 {
 		return nil, fmt.Errorf("manifest entry is empty")
 	}
-	// Dapr talks to this local proxy, which forwards to the real algorithm port and measures app time.
-	proxySrv, proxyPort, err := m.startAppProxy(inst)
-	if err != nil {
-		return nil, err
-	}
-	inst.mu.Lock()
-	inst.proxy = proxySrv
-	inst.mu.Unlock()
+	// Dapr injects APP_PORT=<app-port> into the algorithm process. An intermediate proxy on a
+	// different port would make the app bind Dapr's app-port instead of its own APP_PORT and exit
+	// with "address already in use", so Dapr must reach the algorithm directly.
 	args := []string{
 		"run",
 		"--app-id", inst.Code,
-		"--app-port", strconv.Itoa(proxyPort),
+		"--app-port", strconv.Itoa(appPort),
 		"--dapr-http-port", strconv.Itoa(httpPort),
 		"--dapr-grpc-port", strconv.Itoa(grpcPort),
 		"--placement-host-address", "",
@@ -310,16 +335,17 @@ func (m *Manager) startInstance(inst *AlgoInstance) (<-chan struct{}, error) {
 	cmd := exec.Command(m.opts.DaprBin, args...)
 	cmd.Dir = dir
 	cmd.Env = algorithmEnv(appPort)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	// Isolate algorithm and daprd output into a per-instance log file instead of mixing it into
+	// the platform stdout, so issues can be traced per algorithm after the fact.
+	logFile, lerr := m.openInstanceLog(inst.Code)
+	if lerr != nil {
+		return nil, fmt.Errorf("open algorithm log file failed: %w", lerr)
+	}
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
 	setProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
-		inst.mu.Lock()
-		if inst.proxy == proxySrv {
-			inst.proxy = nil
-		}
-		inst.mu.Unlock()
-		_ = proxySrv.Close()
+		_ = logFile.Close()
 		return nil, err
 	}
 	inst.mu.Lock()
@@ -335,6 +361,9 @@ func (m *Manager) startInstance(inst *AlgoInstance) (<-chan struct{}, error) {
 // it auto-restarts within the configured limit.
 func (m *Manager) watchProcess(inst *AlgoInstance, cmd *exec.Cmd, exitCh chan struct{}) {
 	err := cmd.Wait()
+	if closer, ok := cmd.Stdout.(io.Closer); ok {
+		_ = closer.Close()
+	}
 	close(exitCh)
 
 	inst.mu.Lock()
@@ -357,6 +386,45 @@ func (m *Manager) watchProcess(inst *AlgoInstance, cmd *exec.Cmd, exitCh chan st
 	}
 	logger.Warn("algorithm process exited", "code", inst.Code, "error", err)
 	m.scheduleRestart(inst)
+}
+
+// openInstanceLog opens an append-only log file for one algorithm instance. Logs live outside the
+// version staging directories so they survive publish swaps and staging cleanup.
+func (m *Manager) openInstanceLog(code string) (*os.File, error) {
+	dir := filepath.Join(m.opts.Workspace, code, "logs")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	name := filepath.Join(dir, "instance-"+time.Now().Format("20060102-150405.000")+".log")
+	f, err := os.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	pruneInstanceLogs(dir)
+	return f, nil
+}
+
+// pruneInstanceLogs removes the oldest per-instance log files beyond the retention limit.
+func pruneInstanceLogs(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	logs := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() {
+			logs = append(logs, e.Name())
+		}
+	}
+	if len(logs) <= instanceLogKeep {
+		return
+	}
+	sort.Strings(logs) // Timestamped names sort chronologically.
+	for _, name := range logs[:len(logs)-instanceLogKeep] {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil {
+			logger.Warn("remove old instance log failed", "file", filepath.Join(dir, name), "error", err)
+		}
+	}
 }
 
 // scheduleRestart retries with linear backoff up to the configured limit.

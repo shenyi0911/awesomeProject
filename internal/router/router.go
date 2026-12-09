@@ -6,11 +6,11 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"awesomeProject/internal/handler"
-	"awesomeProject/internal/metrics"
-	"awesomeProject/internal/middleware"
-	"awesomeProject/pkg/logger"
-	"awesomeProject/pkg/response"
+	"algorithm-platform/internal/handler"
+	"algorithm-platform/internal/metrics"
+	"algorithm-platform/internal/middleware"
+	"algorithm-platform/pkg/logger"
+	"algorithm-platform/pkg/response"
 )
 
 // readinessTimeout bounds a single readiness probe.
@@ -33,12 +33,19 @@ type Dependencies struct {
 	MaxUploadBody    int64
 	MaxFileBytes     int64
 	MultipartMemory  int64
-	Metrics          *metrics.Metrics
+	TrustedProxies   []string
+	// RateLimitPerSecond / RateLimitBurst configure the per-IP token bucket; <=0 disables it.
+	RateLimitPerSecond float64
+	RateLimitBurst     int
+	Metrics            *metrics.Metrics
 }
 
 // New creates and configures the Gin engine.
 func New(deps *Dependencies) *gin.Engine {
 	engine := gin.New()
+	// Empty means "trust no proxy": ClientIP falls back to the remote address unless a reverse
+	// proxy is explicitly listed here.
+	engine.SetTrustedProxies(deps.TrustedProxies)
 	if deps.MultipartMemory > 0 {
 		engine.MaxMultipartMemory = deps.MultipartMemory
 	}
@@ -49,6 +56,7 @@ func New(deps *Dependencies) *gin.Engine {
 	engine.Use(middleware.Metrics(deps.Metrics))
 	engine.Use(middleware.CORS(deps.CORSAllowOrigins))
 	engine.Use(middleware.BodyLimit(deps.MaxJSONBody, deps.MaxUploadBody))
+	engine.Use(middleware.RateLimit(deps.RateLimitPerSecond, deps.RateLimitBurst))
 	if deps.AuthToken != "" {
 		engine.Use(middleware.BearerAuth(deps.AuthToken, deps.AuthOperator))
 	} else {
@@ -77,14 +85,7 @@ func New(deps *Dependencies) *gin.Engine {
 	})
 
 	api := engine.Group("/api/v1")
-	{
-		deps.AlgorithmHandler.RegisterRoutes(api)
-		deps.VersionHandler.RegisterRoutes(api)
-		deps.InfoHandler.RegisterRoutes(api)
-		if deps.CalculateHandler != nil {
-			deps.CalculateHandler.RegisterRoutes(api)
-		}
-	}
+	registerRoutes(api, deps)
 
 	engine.NoRoute(func(c *gin.Context) {
 		response.Error(c, response.CodeNotFound, "route not found")

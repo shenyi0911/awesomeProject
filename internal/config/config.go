@@ -60,12 +60,24 @@ type ServerConfig struct {
 	MaxJSONBody     int64    `yaml:"maxJsonBodyBytes"`
 	MaxUploadBody   int64    `yaml:"maxUploadBodyBytes"`
 
-	// CORSAllowOrigins is the CORS allowlist; empty or "*" allows every origin.
+	// CORSAllowOrigins is the CORS allowlist; empty disables cross-origin access, and "*" allows every origin.
 	CORSAllowOrigins []string `yaml:"corsAllowOrigins"`
+	// TrustedProxies is the list of proxy IPs whose X-Forwarded-For is trusted. Empty means no
+	// proxy is trusted and the remote address is used as-is (the safe default).
+	TrustedProxies []string `yaml:"trustedProxies"`
 	// MaxFileBytes caps a single uploaded file; <=0 falls back to the default.
 	MaxFileBytes int64 `yaml:"maxFileBytes"`
 	// MaxMultipartMemory is the in-memory buffer threshold for multipart parsing.
 	MaxMultipartMemory int64 `yaml:"maxMultipartMemoryBytes"`
+	// RateLimit bounds requests per client IP; effective only when enabled.
+	RateLimit RateLimitConfig `yaml:"rateLimit"`
+}
+
+// RateLimitConfig configures the per-IP token bucket.
+type RateLimitConfig struct {
+	Enabled   bool    `yaml:"enabled"`
+	PerSecond float64 `yaml:"perSecond"`
+	Burst     int     `yaml:"burst"`
 }
 
 type LogConfig struct {
@@ -86,6 +98,9 @@ type SQLConfig struct {
 	MaxIdleConns    int      `yaml:"maxIdleConns"`
 	ConnMaxLifetime Duration `yaml:"connMaxLifetime"`
 	ConnMaxIdleTime Duration `yaml:"connMaxIdleTime"`
+	// AutoMigrate lets GORM create missing tables/indexes at startup. Disable in production and
+	// apply schema changes with an external migration tool instead.
+	AutoMigrate *bool `yaml:"autoMigrate"`
 }
 
 // FileStorageConfig configures file storage.
@@ -105,12 +120,13 @@ type S3Config struct {
 
 // RuntimeConfig configures algorithm runtime orchestration.
 type RuntimeConfig struct {
-	Workspace       string   `yaml:"workspace"`
-	DaprBin         string   `yaml:"daprBin"`
-	ReleaseCheck    bool     `yaml:"releaseCheck"`
-	ReleaseCacheTTL Duration `yaml:"releaseCacheTTL"`
-	InvokeTimeout   Duration `yaml:"invokeTimeout"`
-	MaxRestarts     int      `yaml:"maxRestarts"`
+	Workspace        string   `yaml:"workspace"`
+	DaprBin          string   `yaml:"daprBin"`
+	ReleaseCheck     bool     `yaml:"releaseCheck"`
+	ReleaseCacheTTL  Duration `yaml:"releaseCacheTTL"`
+	InvokeTimeout    Duration `yaml:"invokeTimeout"`
+	MaxResponseBytes int64    `yaml:"maxResponseBytes"`
+	MaxRestarts      int      `yaml:"maxRestarts"`
 }
 
 // SessionConfig configures session management.
@@ -119,9 +135,13 @@ type SessionConfig struct {
 	GCInterval       Duration `yaml:"gcInterval"`
 	MaxPerAlgorithm  int      `yaml:"maxPerAlgorithm"`
 	StatefulCacheTTL Duration `yaml:"statefulCacheTTL"`
+	// TouchInterval throttles session renewals; the database is touched at most once per interval.
+	TouchInterval Duration `yaml:"touchInterval"`
+	// LockWait bounds how long a request waits for the same stateful session before failing fast.
+	LockWait Duration `yaml:"lockWait"`
 }
 
-// AuthConfig configures authentication; an empty token disables it (internal/dev environments only).
+// AuthConfig configures authentication; an empty token is rejected in release mode.
 // Operator, when set, is recorded as the audit actor for authenticated requests.
 type AuthConfig struct {
 	Token    string `yaml:"token"`
@@ -191,6 +211,12 @@ func (c *Config) applyDefaults() *Config {
 	if c.Server.MaxMultipartMemory <= 0 {
 		c.Server.MaxMultipartMemory = 8 << 20 // 8 MiB
 	}
+	if c.Server.RateLimit.PerSecond <= 0 {
+		c.Server.RateLimit.PerSecond = 20
+	}
+	if c.Server.RateLimit.Burst <= 0 {
+		c.Server.RateLimit.Burst = 40
+	}
 
 	if c.Log.Level == "" {
 		c.Log.Level = "info"
@@ -214,6 +240,10 @@ func (c *Config) applyDefaults() *Config {
 	if c.Repository.SQL.ConnMaxIdleTime <= 0 {
 		c.Repository.SQL.ConnMaxIdleTime = Duration(5 * time.Minute)
 	}
+	if c.Repository.SQL.AutoMigrate == nil {
+		autoMigrate := true
+		c.Repository.SQL.AutoMigrate = &autoMigrate
+	}
 
 	if c.FileStorage.Type == "" {
 		c.FileStorage.Type = "s3"
@@ -234,6 +264,9 @@ func (c *Config) applyDefaults() *Config {
 	if c.Runtime.InvokeTimeout <= 0 {
 		c.Runtime.InvokeTimeout = Duration(60 * time.Second)
 	}
+	if c.Runtime.MaxResponseBytes <= 0 {
+		c.Runtime.MaxResponseBytes = 32 << 20 // 32 MiB
+	}
 	if c.Runtime.MaxRestarts < 0 {
 		c.Runtime.MaxRestarts = 0
 	}
@@ -250,6 +283,12 @@ func (c *Config) applyDefaults() *Config {
 	if c.Session.StatefulCacheTTL <= 0 {
 		c.Session.StatefulCacheTTL = Duration(30 * time.Second)
 	}
+	if c.Session.TouchInterval <= 0 {
+		c.Session.TouchInterval = Duration(15 * time.Second)
+	}
+	if c.Session.LockWait <= 0 {
+		c.Session.LockWait = Duration(30 * time.Second)
+	}
 	return c
 }
 
@@ -262,6 +301,9 @@ func (c *Config) validate() error {
 	default:
 		return fmt.Errorf("invalid server mode %q (want debug, release or test)", c.Server.Mode)
 	}
+	if c.Server.Mode == "release" && strings.TrimSpace(c.Auth.Token) == "" {
+		return fmt.Errorf("auth.token is required when server.mode is 'release'")
+	}
 	switch c.Log.Level {
 	case "debug", "info", "warn", "error":
 	default:
@@ -270,15 +312,15 @@ func (c *Config) validate() error {
 	if c.Repository.Type != "sql" {
 		return fmt.Errorf("repository.type must be 'sql', got %q", c.Repository.Type)
 	}
-	if c.Repository.SQL.Driver != "postgres" {
-		return fmt.Errorf("repository.sql.driver only supports 'postgres', got %q", c.Repository.SQL.Driver)
+	if c.Repository.SQL.Driver != "postgres" && c.Repository.SQL.Driver != "mysql" {
+		return fmt.Errorf("repository.sql.driver only supports 'postgres' or 'mysql', got %q", c.Repository.SQL.Driver)
 	}
 	if c.Repository.SQL.MaxIdleConns > c.Repository.SQL.MaxOpenConns {
 		return fmt.Errorf("repository.sql.maxIdleConns (%d) must not exceed maxOpenConns (%d)",
 			c.Repository.SQL.MaxIdleConns, c.Repository.SQL.MaxOpenConns)
 	}
 	if strings.TrimSpace(c.Repository.SQL.DSN) == "" {
-		return fmt.Errorf("repository.sql.dsn is required: set PG_DSN in environment or .env")
+		return fmt.Errorf("repository.sql.dsn is required: set PG_DSN (postgres) or MYSQL_DSN (mysql) in environment or .env")
 	}
 	if c.FileStorage.Type != "s3" {
 		return fmt.Errorf("fileStorage.type must be 's3', got %q", c.FileStorage.Type)

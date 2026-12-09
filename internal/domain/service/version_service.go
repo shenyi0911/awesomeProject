@@ -4,8 +4,8 @@ import (
 	"context"
 	"io"
 
-	"awesomeProject/internal/domain/do/entity"
-	"awesomeProject/internal/domain/do/request"
+	"algorithm-platform/internal/domain/do/entity"
+	"algorithm-platform/internal/domain/do/request"
 )
 
 // VersionService manages algorithm versions.
@@ -34,5 +34,5 @@ type VersionService interface {
 	// BatchDownloadFiles streams the selected version files from object storage as a zip archive, preserving relative paths.
 	BatchDownloadFiles(ctx context.Context, versionID string, keys []string) (io.ReadCloser, string, error)
 	// Change logs.
-	ListChangeLog(ctx context.Context, versionID string, limit, offset int) ([]entity.VersionChangeLog, int, error)
+	ListChangeLog(ctx context.Context, versionID string, limit, offset int, afterID string) ([]entity.VersionChangeLog, int, error)
 }

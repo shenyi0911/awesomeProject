@@ -3,7 +3,7 @@ package entity
 import (
 	"time"
 
-	"awesomeProject/internal/domain/enum"
+	"algorithm-platform/internal/domain/enum"
 )
 
 // AlgorithmVersion is a version of an algorithm.

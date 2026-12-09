@@ -1,5 +1,5 @@
 ﻿# start-rustfs-docker.ps1
-# 用 Docker 跑 RustFS（S3 兼容对象存储），作为 awesomeProject 的文件存储后端。
+# 用 Docker 跑 RustFS（S3 兼容对象存储），作为 algorithm-platform 的文件存储后端。
 # 镜像走华为云 SWR 国内镜像，规避 GitHub/Docker Hub 在国内被墙/慢的问题。
 # 容器由 Docker 守护进程托管，常驻不随本脚本退出而终止；命名卷 rustfs-data 持久化数据。
 #

@@ -3,9 +3,9 @@ package service
 import (
 	"context"
 
-	"awesomeProject/internal/domain/do/entity"
-	"awesomeProject/internal/domain/do/request"
-	"awesomeProject/internal/domain/manifest"
+	"algorithm-platform/internal/domain/do/entity"
+	"algorithm-platform/internal/domain/do/request"
+	"algorithm-platform/internal/domain/manifest"
 )
 
 // AlgorithmService is the algorithm registration service.

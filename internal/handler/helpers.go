@@ -3,10 +3,10 @@ package handler
 import (
 	"github.com/gin-gonic/gin"
 
-	"awesomeProject/internal/domain/errs"
-	"awesomeProject/pkg/logger"
-	"awesomeProject/pkg/reqctx"
-	"awesomeProject/pkg/response"
+	"algorithm-platform/internal/domain/errs"
+	"algorithm-platform/pkg/logger"
+	"algorithm-platform/pkg/reqctx"
+	"algorithm-platform/pkg/response"
 )
 
 // respondError maps domain error categories to HTTP business codes instead of matching strings.

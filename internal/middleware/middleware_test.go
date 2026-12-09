@@ -1,4 +1,4 @@
-package middleware
+package middleware_test
 
 import (
 	"io"
@@ -9,8 +9,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	platformmetrics "awesomeProject/internal/metrics"
-	"awesomeProject/pkg/reqctx"
+	platformmetrics "algorithm-platform/internal/metrics"
+	"algorithm-platform/internal/middleware"
+	"algorithm-platform/pkg/reqctx"
 )
 
 func newTestEngine(mw gin.HandlerFunc) *gin.Engine {
@@ -26,7 +27,7 @@ func newTestEngine(mw gin.HandlerFunc) *gin.Engine {
 }
 
 func TestCORSWildcard(t *testing.T) {
-	r := newTestEngine(CORS(nil))
+	r := newTestEngine(middleware.CORS([]string{"*"}))
 	req := httptest.NewRequest(http.MethodGet, "/api", nil)
 	req.Header.Set("Origin", "http://example.com")
 	w := httptest.NewRecorder()
@@ -36,8 +37,19 @@ func TestCORSWildcard(t *testing.T) {
 	}
 }
 
+func TestCORSDisabledWhenEmpty(t *testing.T) {
+	r := newTestEngine(middleware.CORS(nil))
+	req := httptest.NewRequest(http.MethodGet, "/api", nil)
+	req.Header.Set("Origin", "http://example.com")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("Allow-Origin = %q, want empty", got)
+	}
+}
+
 func TestCORSAllowlist(t *testing.T) {
-	r := newTestEngine(CORS([]string{"http://allowed.example"}))
+	r := newTestEngine(middleware.CORS([]string{"http://allowed.example"}))
 	cases := map[string]string{
 		"http://allowed.example": "http://allowed.example",
 		"http://other.example":   "",
@@ -54,7 +66,7 @@ func TestCORSAllowlist(t *testing.T) {
 }
 
 func TestBearerAuth(t *testing.T) {
-	r := newTestEngine(BearerAuth("secret", "alice"))
+	r := newTestEngine(middleware.BearerAuth("secret", "alice"))
 
 	req := httptest.NewRequest(http.MethodGet, "/api", nil)
 	w := httptest.NewRecorder()
@@ -76,7 +88,7 @@ func TestBearerAuth(t *testing.T) {
 }
 
 func TestBearerAuthAllowsProbes(t *testing.T) {
-	r := newTestEngine(BearerAuth("secret", ""))
+	r := newTestEngine(middleware.BearerAuth("secret", ""))
 	for _, path := range []string{"/health", "/ready"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		w := httptest.NewRecorder()
@@ -91,7 +103,7 @@ func TestMetricsMiddleware(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	m := platformmetrics.New()
 	r := gin.New()
-	r.Use(Metrics(m))
+	r.Use(middleware.Metrics(m))
 	r.GET("/x", func(c *gin.Context) { c.String(http.StatusOK, "ok") })
 
 	req := httptest.NewRequest(http.MethodGet, "/x", nil)
@@ -108,7 +120,7 @@ func TestMetricsMiddleware(t *testing.T) {
 func TestBodyLimit(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	r.Use(BodyLimit(10, 100))
+	r.Use(middleware.BodyLimit(10, 100))
 	r.POST("/", func(c *gin.Context) {
 		if _, err := io.ReadAll(c.Request.Body); err != nil {
 			c.String(http.StatusRequestEntityTooLarge, "too large")
