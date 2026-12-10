@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -66,7 +67,13 @@ func TestStagingDirRejectsTraversal(t *testing.T) {
 	if _, err := m.stagingDir("demo", "v1"); err != nil {
 		t.Fatalf("valid version rejected: %v", err)
 	}
-	for _, ver := range []string{"..", "../x", "..\\x", "a/../../b"} {
+	// Build traversal cases with the platform separator: a backslash is a separator on Windows
+	// but an ordinary filename character on Unix, so a hard-coded "..\x" is only invalid on Windows.
+	traversals := []string{"..", "a/../../b", filepath.Join("..", "x")}
+	if runtime.GOOS == "windows" {
+		traversals = append(traversals, `..\x`)
+	}
+	for _, ver := range traversals {
 		if _, err := m.stagingDir("demo", ver); err == nil {
 			t.Errorf("stagingDir accepted escaping version %q", ver)
 		}
