@@ -11,7 +11,7 @@
       "gridPos": { "h": 5, "w": 24, "x": 0, "y": 0 },
       "options": {
         "mode": "markdown",
-        "content": "### 调用阶段\n- `total`：平台一次调用总耗时（不含 HTTP 读写、鉴权等最外层开销）。\n- `platform`：`total - dapr_call`，平台侧纯开销。\n- `gate`：实例检查 + 发布闸门（DB/缓存）。\n- `meta`：算法元数据读取（带缓存）。\n- `session`：有状态算法的会话解析（DB）。\n- `dapr_call`：平台 → Dapr sidecar → 算法 → 返回。\n- `algorithm`：Dapr → 本地计时代理 → 算法应用，表示算法自身执行耗时（含本地 HTTP 转发开销）。\n- `postprocess`：会话注入、算法元数据回填。\n\n**Dapr 开销 ≈ dapr_call - algorithm**。下方三张图按算法/方法展示平台、算法、Dapr 的平均耗时。"
+        "content": "### 调用阶段\n- `total`：平台一次调用总耗时（不含 HTTP 读写、鉴权等最外层开销）。\n- `platform`：`total - dapr_call`，平台侧纯开销。\n- `gate`：实例检查 + 发布闸门（DB/缓存）。\n- `meta`：算法元数据读取（带缓存）。\n- `session`：有状态算法的会话解析（DB）。\n- `dapr_call`：平台 → Dapr sidecar → 算法 → 返回（含算法执行时间与 Dapr 转发开销）。\n- `postprocess`：会话注入、算法元数据回填。\n\nDapr 直连算法，不插入中间代理，因此不再单独拆分算法纯耗时；下方三张图按算法/方法展示平台、Dapr+算法、总耗时。"
       }
     },
     {
@@ -161,7 +161,7 @@
     {
       "id": 11,
       "type": "timeseries",
-      "title": "各算法/方法 算法耗时均值",
+      "title": "各算法/方法 Dapr+算法耗时均值",
       "gridPos": { "h": 8, "w": 8, "x": 8, "y": 37 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
@@ -169,7 +169,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (code, method) (rate(awesome_invoke_phase_duration_seconds_sum{phase=\"algorithm\"}[1m])) / clamp_min(sum by (code, method) (rate(awesome_invoke_phase_duration_seconds_count{phase=\"algorithm\"}[1m])), 1e-9)",
+          "expr": "sum by (code, method) (rate(awesome_invoke_phase_duration_seconds_sum{phase=\"dapr_call\"}[1m])) / clamp_min(sum by (code, method) (rate(awesome_invoke_phase_duration_seconds_count{phase=\"dapr_call\"}[1m])), 1e-9)",
           "legendFormat": "{{code}}/{{method}}"
         }
       ]
@@ -177,7 +177,7 @@
     {
       "id": 12,
       "type": "timeseries",
-      "title": "各算法/方法 Dapr 开销均值",
+      "title": "各算法/方法 总耗时均值",
       "gridPos": { "h": 8, "w": 8, "x": 16, "y": 37 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
@@ -185,7 +185,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (code, method) (rate(awesome_invoke_phase_duration_seconds_sum{phase=\"dapr_call\"}[1m])) / clamp_min(sum by (code, method) (rate(awesome_invoke_phase_duration_seconds_count{phase=\"dapr_call\"}[1m])), 1e-9) - sum by (code, method) (rate(awesome_invoke_phase_duration_seconds_sum{phase=\"algorithm\"}[1m])) / clamp_min(sum by (code, method) (rate(awesome_invoke_phase_duration_seconds_count{phase=\"algorithm\"}[1m])), 1e-9)",
+          "expr": "sum by (code, method) (rate(awesome_invoke_phase_duration_seconds_sum{phase=\"total\"}[1m])) / clamp_min(sum by (code, method) (rate(awesome_invoke_phase_duration_seconds_count{phase=\"total\"}[1m])), 1e-9)",
           "legendFormat": "{{code}}/{{method}}"
         }
       ]

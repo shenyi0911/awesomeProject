@@ -110,14 +110,12 @@ go run .
 - `gate`：实例检查 + 发布闸门
 - `meta`：算法元数据读取（带缓存）
 - `session`：有状态算法会话解析
-- `dapr_call`：平台 → Dapr → 算法 → 返回
-- `algorithm`：Dapr → 本地计时代理 → 算法应用，表示算法自身执行耗时
+- `dapr_call`：平台 → Dapr → 算法 → 返回（含算法自身执行时间与 Dapr 转发开销）
 - `postprocess`：会话注入、算法元数据回填
 - `platform`：`total - dapr_call`，平台侧纯开销
 
-平台开销 = `platform`；Dapr 开销 ≈ `dapr_call - algorithm`。`algorithm` 由平台在 Dapr 与算法之间插入的本地反向代理测量，因此无需额外抓取 daprd 指标。
-
-重启后端后，启动算法时会自动使用新的“Dapr → 本地代理 → 算法”链路；之后的调用会同时产生平台、算法、Dapr 三段耗时。
+平台开销 = `platform`。Dapr 直连算法（不插入中间代理），`dapr_call` 内部不再拆分算法纯耗时与
+Dapr 转发开销；需要算法侧精确耗时时可在算法内自行埋点。
 
 本地启动 Prometheus + Grafana：
 
