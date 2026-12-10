@@ -56,8 +56,10 @@ func (m *Manager) launch(ctx context.Context, inst *AlgoInstance) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("launch of algorithm %s canceled: %w", inst.Code, err)
 	}
-	if m.rootCtx != nil && m.rootCtx.Err() != nil {
-		return fmt.Errorf("launch of algorithm %s canceled: service is shutting down", inst.Code)
+	if rc := m.rootCtx.Load(); rc != nil {
+		if rc.(context.Context).Err() != nil {
+			return fmt.Errorf("launch of algorithm %s canceled: service is shutting down", inst.Code)
+		}
 	}
 	if m.stopped.Load() {
 		return fmt.Errorf("launch of algorithm %s canceled: runtime is stopping", inst.Code)
@@ -420,8 +422,10 @@ func (m *Manager) scheduleRestart(inst *AlgoInstance) {
 		return
 	}
 
-	ctx := m.rootCtx
-	if ctx == nil {
+	var ctx context.Context
+	if rc := m.rootCtx.Load(); rc != nil {
+		ctx = rc.(context.Context)
+	} else {
 		ctx = context.Background()
 	}
 	released, err := m.isReleased(ctx, inst.Code)

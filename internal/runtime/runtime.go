@@ -148,7 +148,7 @@ type Manager struct {
 	launchWG sync.WaitGroup
 	stopped  atomic.Bool
 
-	rootCtx context.Context
+	rootCtx atomic.Value // stores context.Context, set once by Start, read by any goroutine
 }
 
 var _ port.Runtime = (*Manager)(nil)
@@ -180,7 +180,7 @@ func (m *Manager) Start(ctx context.Context) {
 	m.launchMu.Lock()
 	m.stopped.Store(false)
 	m.launchMu.Unlock()
-	m.rootCtx = ctx
+	m.rootCtx.Store(ctx)
 	if m.opts.Resolver == nil {
 		logger.Warn("version resolver is not configured, skip startup launch")
 		return
