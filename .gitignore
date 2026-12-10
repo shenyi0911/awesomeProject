@@ -13,3 +13,6 @@ awesomeProject.exe
 .vscode/
 .trae/
 .screenshots/
+
+# 本地临时脚本（commit 辅助，勿入库）
+commit-work.ps1
