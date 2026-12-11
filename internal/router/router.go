@@ -22,6 +22,11 @@ type Dependencies struct {
 	VersionHandler   *handler.VersionHandler
 	InfoHandler      *handler.InfoHandler
 	CalculateHandler *handler.CalculateHandler
+	// SyncExportHandler is set on the central deployment; SyncPullHandler on the offline one.
+	SyncExportHandler *handler.SyncExportHandler
+	SyncPullHandler   *handler.SyncPullHandler
+	// DeployMode is reported by /health so the frontend can show offline-only actions.
+	DeployMode string
 
 	// Readiness checks downstream dependencies (database, object storage) for /ready.
 	Readiness func(context.Context) error
@@ -65,7 +70,7 @@ func New(deps *Dependencies) *gin.Engine {
 
 	// Health check (BearerAuth already allows /health).
 	engine.GET("/health", func(c *gin.Context) {
-		response.Success(c, gin.H{"status": "up"})
+		response.Success(c, gin.H{"status": "up", "deployMode": deps.DeployMode})
 	})
 	if deps.Metrics != nil {
 		engine.GET("/metrics", gin.WrapH(deps.Metrics.Handler()))

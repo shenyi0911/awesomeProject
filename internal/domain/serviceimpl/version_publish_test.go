@@ -76,6 +76,9 @@ func (f *fakeVerRepo) ListAllByAlgorithm(_ context.Context, algorithmID string) 
 	}
 	return out, nil
 }
+func (f *fakeVerRepo) GetFile(context.Context, string, string) (*entity.AlgorithmFile, error) {
+	return nil, errsNotFound()
+}
 func (f *fakeVerRepo) GetActiveByAlgorithm(context.Context, string) (*entity.AlgorithmVersion, error) {
 	return nil, errsNotFound()
 }

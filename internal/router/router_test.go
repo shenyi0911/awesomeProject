@@ -92,3 +92,18 @@ func TestNoRoute(t *testing.T) {
 		t.Fatalf("code = %d, want %d", body.Code, response.CodeNotFound)
 	}
 }
+
+// TestSyncRoutesCoexistWithInvokeWildcard guards the routing rule: /api/v1/sync/* must be
+// registered without conflicting with the generic /:code/:method invoke route. Building the
+// engine panics on a route-tree conflict, so successful construction is the assertion.
+func TestSyncRoutesCoexistWithInvokeWildcard(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	_ = router.New(&router.Dependencies{
+		AlgorithmHandler:  handler.NewAlgorithmHandler(nil),
+		VersionHandler:    handler.NewVersionHandler(nil, 0),
+		InfoHandler:       handler.NewInfoHandler(nil),
+		CalculateHandler:  handler.NewCalculateHandler(nil),
+		SyncExportHandler: handler.NewSyncExportHandler(nil),
+		SyncPullHandler:   handler.NewSyncPullHandler(nil),
+	})
+}

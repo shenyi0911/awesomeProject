@@ -45,6 +45,8 @@ type VersionRepository interface {
 	ListByAlgorithm(ctx context.Context, algorithmID string, filter request.VersionFilter) ([]entity.AlgorithmVersion, int, error)
 	// ListAllByAlgorithm returns all versions of an algorithm without pagination (used by internal rules and stats).
 	ListAllByAlgorithm(ctx context.Context, algorithmID string) ([]entity.AlgorithmVersion, error)
+	// GetFile returns one version file by its version and relative name (used by the sync export API).
+	GetFile(ctx context.Context, versionID, name string) (*entity.AlgorithmFile, error)
 	GetActiveByAlgorithm(ctx context.Context, algorithmID string) (*entity.AlgorithmVersion, error)
 	// ActivateVersion archives the other versions of the algorithm and marks the target
 	// version as released and active, all within one transaction.

@@ -266,6 +266,20 @@ func (r *gormVersionRepo) ListAllByAlgorithm(ctx context.Context, algorithmID st
 	return result, nil
 }
 
+// GetFile returns one version file by its version and relative name.
+func (r *gormVersionRepo) GetFile(ctx context.Context, versionID, name string) (*entity.AlgorithmFile, error) {
+	var m dao.VersionFileModel
+	err := r.db.WithContext(ctx).Where("version_id = ? AND name = ?", versionID, name).Take(&m).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, errs.NotFoundf("version file not found: %s", name)
+	}
+	if err != nil {
+		return nil, err
+	}
+	f := m.ToEntity()
+	return &f, nil
+}
+
 func (r *gormVersionRepo) GetActiveByAlgorithm(ctx context.Context, algorithmID string) (*entity.AlgorithmVersion, error) {
 	var m dao.VersionModel
 	if err := r.db.WithContext(ctx).

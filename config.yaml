@@ -72,3 +72,16 @@ session:
 auth:
   token: ${API_TOKEN:-}
   operator: ${API_OPERATOR:-}
+
+# 部署形态（同一二进制）：
+#   central：中心版，持有权威数据，暴露 /api/v1/sync/snapshot 与 /api/v1/sync/files 供离线端拉取
+#   offline：离线版，通过 POST /api/v1/sync/pull 从中心一键同步（中心 → 离线单向，以中心为准覆盖）
+deploy:
+  mode: ${DEPLOY_MODE:-central}
+
+# 离线版同步客户端配置（deploy.mode=offline 时生效）
+sync:
+  centralURL: ${SYNC_CENTRAL_URL:-}  # 中心版地址，例如 https://central.example.com
+  token: ${SYNC_TOKEN:-}             # 中心版的 API_TOKEN
+  timeout: 8m                        # 单次同步总超时，应小于 server.writeTimeout
+  concurrency: 4                     # 文件下载并发数

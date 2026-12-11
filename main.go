@@ -24,6 +24,7 @@ import (
 	"algorithm-platform/internal/repository/gormrepo"
 	"algorithm-platform/internal/router"
 	"algorithm-platform/internal/runtime"
+	"algorithm-platform/internal/syncsource"
 	"algorithm-platform/pkg/logger"
 )
 
@@ -65,6 +66,7 @@ func main() {
 	verRepo := gormrepo.NewGORMVersionRepository(db)
 	infoRepo := gormrepo.NewInfoRepository(algoRepo, verRepo)
 	sessRepo := gormrepo.NewGORMSessionRepository(db)
+	syncRepo := gormrepo.NewGORMSyncRepository(db)
 
 	fileStorage, err := filestorage.NewS3FileStorage(
 		cfg.FileStorage.S3.Endpoint,
@@ -112,11 +114,46 @@ func main() {
 	// Algorithm updates/deletes must drop cached invocation metadata immediately.
 	algoSvc.SetMetaInvalidator(invokeApp.InvalidateMeta)
 
+	// Deployment shape: same binary, different sync endpoint and client.
+	var syncExportHandler *handler.SyncExportHandler
+	var syncPullHandler *handler.SyncPullHandler
+	switch cfg.Deploy.Mode {
+	case "offline":
+		if cfg.Sync.Token == "" {
+			logger.Warn("sync.token is empty; the offline node will call the central API without authentication")
+		}
+		source := syncsource.NewHTTPSource(cfg.Sync.CentralURL, cfg.Sync.Token, cfg.Sync.Timeout.D())
+		pullApp := app.NewSyncApp(app.SyncOptions{
+			AlgoRepo:    algoRepo,
+			VerRepo:     verRepo,
+			SyncRepo:    syncRepo,
+			Storage:     fileStorage,
+			Sessions:    sessRepo,
+			Launcher:    rtMgr,
+			Source:      source,
+			Timeout:     cfg.Sync.Timeout.D(),
+			Concurrency: cfg.Sync.Concurrency,
+		})
+		syncPullHandler = handler.NewSyncPullHandler(pullApp)
+	default: // central
+		exportApp := app.NewSyncApp(app.SyncOptions{
+			AlgoRepo: algoRepo,
+			VerRepo:  verRepo,
+			SyncRepo: syncRepo,
+			Storage:  fileStorage,
+			Timeout:  cfg.Sync.Timeout.D(),
+		})
+		syncExportHandler = handler.NewSyncExportHandler(exportApp)
+	}
+
 	deps := &router.Dependencies{
 		AlgorithmHandler: handler.NewAlgorithmHandler(algoSvc),
 		VersionHandler:   handler.NewVersionHandler(verSvc, cfg.Server.MaxFileBytes),
 		InfoHandler:      handler.NewInfoHandler(infoSvc),
 		CalculateHandler: handler.NewCalculateHandler(invokeApp),
+		SyncExportHandler: syncExportHandler,
+		SyncPullHandler:   syncPullHandler,
+		DeployMode:        cfg.Deploy.Mode,
 		Readiness: func(ctx context.Context) error {
 			if err := sqlDB.PingContext(ctx); err != nil {
 				return fmt.Errorf("database ping failed: %w", err)
@@ -165,7 +202,7 @@ func main() {
 	serverErr := make(chan error, 1)
 	go func() {
 		logger.Info("server starting", "addr", cfg.Addr(), "mode", cfg.Server.Mode,
-			"repository", cfg.Repository.Type, "auth", cfg.Auth.Token != "")
+			"deploy", cfg.Deploy.Mode, "repository", cfg.Repository.Type, "auth", cfg.Auth.Token != "")
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErr <- err
 		}

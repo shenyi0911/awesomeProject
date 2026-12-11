@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -47,6 +48,24 @@ type Config struct {
 	Runtime     RuntimeConfig     `yaml:"runtime"`
 	Session     SessionConfig     `yaml:"session"`
 	Auth        AuthConfig        `yaml:"auth"`
+	Deploy      DeployConfig      `yaml:"deploy"`
+	Sync        SyncConfig        `yaml:"sync"`
+}
+
+// DeployConfig selects the deployment shape. Both modes run the same binary:
+//   - central: hosts the source of truth and exposes the sync export API.
+//   - offline: pulls a central-authoritative snapshot from sync.centralURL.
+type DeployConfig struct {
+	Mode string `yaml:"mode"`
+}
+
+// SyncConfig configures the offline pull client.
+type SyncConfig struct {
+	CentralURL string   `yaml:"centralURL"`
+	Token      string   `yaml:"token"`
+	Timeout    Duration `yaml:"timeout"`
+	// Concurrency bounds parallel file downloads during one pull.
+	Concurrency int `yaml:"concurrency"`
 }
 
 type ServerConfig struct {
@@ -289,6 +308,18 @@ func (c *Config) applyDefaults() *Config {
 	if c.Session.LockWait <= 0 {
 		c.Session.LockWait = Duration(30 * time.Second)
 	}
+
+	if c.Deploy.Mode == "" {
+		c.Deploy.Mode = "central"
+	}
+	if c.Sync.Timeout <= 0 {
+		// Keep the default below server.writeTimeout so a synchronous pull can finish before the
+		// HTTP write deadline closes the connection.
+		c.Sync.Timeout = Duration(8 * time.Minute)
+	}
+	if c.Sync.Concurrency <= 0 {
+		c.Sync.Concurrency = 4
+	}
 	return c
 }
 
@@ -327,6 +358,20 @@ func (c *Config) validate() error {
 	}
 	if c.FileStorage.S3.AccessKey == "" || c.FileStorage.S3.SecretKey == "" {
 		return fmt.Errorf("fileStorage.s3 accessKey/secretKey are required: set S3_ACCESS_KEY / S3_SECRET_KEY in environment or .env")
+	}
+	switch c.Deploy.Mode {
+	case "central":
+	case "offline":
+		raw := strings.TrimSpace(c.Sync.CentralURL)
+		if raw == "" {
+			return fmt.Errorf("sync.centralURL is required when deploy.mode is 'offline'")
+		}
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("sync.centralURL must be an absolute http(s) URL, got %q", raw)
+		}
+	default:
+		return fmt.Errorf("invalid deploy.mode %q (want central or offline)", c.Deploy.Mode)
 	}
 	return nil
 }

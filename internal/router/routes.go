@@ -41,6 +41,17 @@ func registerRoutes(api *gin.RouterGroup, deps *Dependencies) {
 		info.GET("/dashboard", deps.InfoHandler.GetDashboardStats)
 	}
 
+	// Sync endpoints are mounted by deployment mode: the central node exports, the offline node pulls.
+	// Register them before the generic /:code wildcard so the static /sync prefix always wins.
+	sync := api.Group("/sync")
+	if deps.SyncExportHandler != nil {
+		sync.GET("/snapshot", deps.SyncExportHandler.Snapshot)
+		sync.GET("/files", deps.SyncExportHandler.DownloadFile)
+	}
+	if deps.SyncPullHandler != nil {
+		sync.POST("/pull", deps.SyncPullHandler.Pull)
+	}
+
 	if deps.CalculateHandler != nil {
 		api.POST("/:code/:method", deps.CalculateHandler.InvokeGeneric)
 		api.GET("/:code/metadata", deps.CalculateHandler.Metadata) // Algorithm self-description.
