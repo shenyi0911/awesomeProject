@@ -147,10 +147,10 @@ func main() {
 	}
 
 	deps := &router.Dependencies{
-		AlgorithmHandler: handler.NewAlgorithmHandler(algoSvc),
-		VersionHandler:   handler.NewVersionHandler(verSvc, cfg.Server.MaxFileBytes),
-		InfoHandler:      handler.NewInfoHandler(infoSvc),
-		CalculateHandler: handler.NewCalculateHandler(invokeApp),
+		AlgorithmHandler:  handler.NewAlgorithmHandler(algoSvc),
+		VersionHandler:    handler.NewVersionHandler(verSvc, cfg.Server.MaxFileBytes),
+		InfoHandler:       handler.NewInfoHandler(infoSvc),
+		CalculateHandler:  handler.NewCalculateHandler(invokeApp),
 		SyncExportHandler: syncExportHandler,
 		SyncPullHandler:   syncPullHandler,
 		DeployMode:        cfg.Deploy.Mode,
