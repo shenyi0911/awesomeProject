@@ -1,6 +1,8 @@
 package app
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"algorithm-platform/internal/domain/do/entity"
@@ -37,7 +39,10 @@ func syncFixture() (*entity.Algorithm, []entity.AlgorithmVersion, *entity.SyncAl
 	remoteVersion.Files = append([]entity.AlgorithmFile(nil), version.Files...)
 	remote := &entity.SyncAlgorithm{
 		Algorithm: algo,
-		Versions:  []entity.AlgorithmVersion{remoteVersion},
+		Versions: []entity.SyncVersion{{
+			AlgorithmVersion: remoteVersion,
+			Revision:         remoteVersion.Revision,
+		}},
 	}
 	remote.Port = 0
 	return &algo, []entity.AlgorithmVersion{version}, remote
@@ -71,6 +76,40 @@ func TestSameSnapshotDetectsFileChange(t *testing.T) {
 	remote.Versions[0].Files[0].Size = 11
 	if sameSnapshot(local, versions, remote) {
 		t.Fatal("sameSnapshot = true, want false after file size change")
+	}
+}
+
+func TestSameSnapshotDetectsRevisionChange(t *testing.T) {
+	local, versions, remote := syncFixture()
+	remote.Versions[0].Revision++
+	if sameSnapshot(local, versions, remote) {
+		t.Fatal("sameSnapshot = true, want false when the central revision advanced")
+	}
+}
+
+// TestSyncSnapshotWireCarriesRevision guards the regression where Revision (json:"-") was
+// dropped during snapshot serialization, breaking the stale-version detection entirely.
+func TestSyncSnapshotWireCarriesRevision(t *testing.T) {
+	_, _, remote := syncFixture()
+	raw, err := json.Marshal(remote)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(raw), `"revision":2`) {
+		t.Fatalf("snapshot JSON does not carry the revision: %s", raw)
+	}
+	var got entity.SyncAlgorithm
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(got.Versions) != 1 || got.Versions[0].Revision != 2 {
+		t.Fatalf("revision after round-trip = %+v, want 2", got.Versions)
+	}
+	if got.Versions[0].AlgorithmVersion.Revision != 0 {
+		t.Fatalf("embedded Revision must stay zero after decoding, got %d", got.Versions[0].AlgorithmVersion.Revision)
+	}
+	if av := got.Versions[0].ToAlgorithmVersion(); av.Revision != 2 {
+		t.Fatalf("ToAlgorithmVersion must backfill the wire revision, got %d", av.Revision)
 	}
 }
 

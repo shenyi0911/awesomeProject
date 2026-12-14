@@ -102,6 +102,9 @@ powershell -ExecutionPolicy Bypass -File start-dev.ps1
 | `central`（中心版） | 持有权威数据，供离线端拉取 | `GET /api/v1/sync/snapshot`、`GET /api/v1/sync/files` |
 | `offline`（离线版） | 内网/隔离环境运行，联网时一键拉取中心数据 | `POST /api/v1/sync/pull` |
 
+> 离线版是中心数据的只读镜像：同步以中心为准，离线端本地产生的会话与变更日志会在对应算法
+> 数据被覆盖时丢弃（中心端保留权威审计历史）；离线端的本地改动不会回传中心。
+
 中心版配置（`config.yaml` 保持默认即可，暴露同步接口）：
 
 ```yaml
@@ -110,6 +113,13 @@ deploy:
 auth:
   token: ${API_TOKEN}          # 离线端用同一个 token 拉取
 ```
+
+本地开发若不想配置 token，可设置 `SYNC_ALLOW_UNAUTHENTICATED=true`（`sync.allowUnauthenticated`
+默认取该环境变量，缺省为 `false`）；此时需保持 `API_TOKEN` 为空，前端无需带鉴权头。
+
+> 中心版启动时校验 `auth.token` 非空：否则 `/api/v1/sync/snapshot`、`/api/v1/sync/files`
+> 会无鉴权暴露全量算法元数据与版本文件。仅本地开发可用 `sync.allowUnauthenticated: true`
+> 显式放行，服务器部署禁止使用。
 
 离线版通过环境变量配置中心地址与凭据：
 
@@ -130,6 +140,11 @@ sync:
 ```
 
 一键同步：`POST /api/v1/sync/pull`（需要离线版本地的 `auth.token`）。返回标准响应信封，`data` 为同步摘要，包括更新/跳过的算法数、下载/跳过的文件数、已重新拉起的算法以及逐算法的错误：
+
+> 部署注意：`pull` 是同步长请求（最长 `sync.timeout`，默认 8m），反向代理需要放行——
+> 例如 nginx 的 `proxy_read_timeout` / `proxy_send_timeout` 需 ≥ 600s，否则连接被中间截断。
+> 每个算法内部的写入是原子的，但整个 pull 不是：被截断时已完成的算法会保留、未完成的
+> 下次同步自动补齐。快照目前全量生成（内存 + 每算法一次查询），规模增大后再考虑分页。
 
 ```json
 {

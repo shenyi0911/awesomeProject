@@ -59,6 +59,7 @@ type syncApp struct {
 	source      port.SyncSource
 	timeout     time.Duration
 	concurrency int
+	pullMu      sync.Mutex
 }
 
 // NewSyncApp creates the sync application service.
@@ -86,6 +87,8 @@ func NewSyncApp(opts SyncOptions) *syncApp {
 
 // Snapshot builds the central-authoritative export. It reads every algorithm with all versions
 // and file references; sessions and change logs stay local and are not exported.
+// TODO(scale): the snapshot is built fully in memory with one extra query per algorithm and
+// serialized as a single JSON body; paginate or stream once the corpus grows large.
 func (a *syncApp) Snapshot(ctx context.Context) (*entity.SyncSnapshot, error) {
 	algos, err := a.algoRepo.ListAll(ctx)
 	if err != nil {
@@ -97,7 +100,14 @@ func (a *syncApp) Snapshot(ctx context.Context) (*entity.SyncSnapshot, error) {
 		if verr != nil {
 			return nil, verr
 		}
-		out = append(out, entity.SyncAlgorithm{Algorithm: algos[i], Versions: versions})
+		svs := make([]entity.SyncVersion, 0, len(versions))
+		for j := range versions {
+			svs = append(svs, entity.SyncVersion{
+				AlgorithmVersion: versions[j],
+				Revision:         versions[j].Revision,
+			})
+		}
+		out = append(out, entity.SyncAlgorithm{Algorithm: algos[i], Versions: svs})
 	}
 	return &entity.SyncSnapshot{GeneratedAt: time.Now().UTC(), Algorithms: out}, nil
 }
@@ -124,6 +134,13 @@ func (a *syncApp) Pull(ctx context.Context) (*entity.SyncResult, error) {
 	if a.source == nil {
 		return nil, errs.New(errs.KindUnavailable, "sync source is not configured (deploy.mode must be offline)")
 	}
+	// A pull can run for minutes; serialize concurrent requests instead of racing two full
+	// mirrors (duplicate downloads, double apply, double relaunch).
+	if !a.pullMu.TryLock() {
+		return nil, errs.New(errs.KindTooMany, "a sync pull is already running")
+	}
+	defer a.pullMu.Unlock()
+
 	ctx, cancel := context.WithTimeout(ctx, a.timeout)
 	defer cancel()
 
@@ -206,7 +223,11 @@ func (a *syncApp) pullOne(ctx context.Context, sa *entity.SyncAlgorithm, res *en
 		return err
 	}
 
-	if err := a.syncRepo.ApplyAlgorithmSnapshot(ctx, &sa.Algorithm, sa.Versions); err != nil {
+	versions := make([]entity.AlgorithmVersion, 0, len(sa.Versions))
+	for i := range sa.Versions {
+		versions = append(versions, sa.Versions[i].ToAlgorithmVersion())
+	}
+	if err := a.syncRepo.ApplyAlgorithmSnapshot(ctx, &sa.Algorithm, versions); err != nil {
 		return err
 	}
 	// The version set changed, so locally cached sessions may point at stale in-process state.
@@ -237,9 +258,13 @@ func (a *syncApp) downloadChangedFiles(ctx context.Context, local *entity.Algori
 	for i := range sa.Versions {
 		rv := &sa.Versions[i]
 		lv := localByID[rv.ID]
+		// A version whose revision changed centrally must be re-downloaded in full: the
+		// revision bumps on every file replacement, and file metadata carries no content
+		// digest, so a same-name/same-size replacement would otherwise never propagate.
+		staleVersion := lv == nil || lv.Revision != rv.Revision
 		for j := range rv.Files {
 			f := rv.Files[j]
-			if lv != nil && hasSameFile(lv.Files, f) {
+			if !staleVersion && hasSameFile(lv.Files, f) {
 				skipped++
 				continue
 			}
@@ -335,7 +360,7 @@ func sameSnapshot(local *entity.Algorithm, localVersions []entity.AlgorithmVersi
 	return true
 }
 
-func sameVersion(lv, rv *entity.AlgorithmVersion) bool {
+func sameVersion(lv *entity.AlgorithmVersion, rv *entity.SyncVersion) bool {
 	if lv.Version != rv.Version || lv.Description != rv.Description || lv.Status != rv.Status ||
 		lv.IsActive != rv.IsActive || lv.EntryPoint != rv.EntryPoint || lv.ParameterSpec != rv.ParameterSpec ||
 		lv.ReleaseNote != rv.ReleaseNote || lv.Revision != rv.Revision {
