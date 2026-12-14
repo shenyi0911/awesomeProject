@@ -66,6 +66,9 @@ type SyncConfig struct {
 	Timeout    Duration `yaml:"timeout"`
 	// Concurrency bounds parallel file downloads during one pull.
 	Concurrency int `yaml:"concurrency"`
+	// AllowUnauthenticated disables the central-mode auth.token requirement. It exists only for
+	// local development: a central deployment without a token exposes the whole sync export API.
+	AllowUnauthenticated bool `yaml:"allowUnauthenticated"`
 }
 
 type ServerConfig struct {
@@ -361,6 +364,9 @@ func (c *Config) validate() error {
 	}
 	switch c.Deploy.Mode {
 	case "central":
+		if strings.TrimSpace(c.Auth.Token) == "" && !c.Sync.AllowUnauthenticated {
+			return fmt.Errorf("auth.token is required in central mode (the sync export API would be unauthenticated); set sync.allowUnauthenticated: true only for local development")
+		}
 	case "offline":
 		raw := strings.TrimSpace(c.Sync.CentralURL)
 		if raw == "" {

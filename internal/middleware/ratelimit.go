@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -69,7 +70,9 @@ func (b *tokenBucket) allow(key string) bool {
 }
 
 // RateLimit limits requests per client IP with an in-memory token bucket. rate<=0 or burst<=0
-// disables limiting entirely. Health/readiness/metrics and preflight requests are never limited.
+// disables limiting entirely. Health/readiness/metrics, preflight requests and the sync API are
+// never limited: sync is machine-to-machine traffic that would otherwise exhaust the shared
+// per-IP bucket with its burst of file requests and break the whole pull.
 func RateLimit(rate float64, burst int) gin.HandlerFunc {
 	if rate <= 0 || burst <= 0 {
 		return func(c *gin.Context) { c.Next() }
@@ -79,7 +82,8 @@ func RateLimit(rate float64, burst int) gin.HandlerFunc {
 		if c.Request.Method == http.MethodOptions ||
 			c.Request.URL.Path == "/health" ||
 			c.Request.URL.Path == "/ready" ||
-			c.Request.URL.Path == "/metrics" {
+			c.Request.URL.Path == "/metrics" ||
+			strings.HasPrefix(c.Request.URL.Path, "/api/v1/sync/") {
 			c.Next()
 			return
 		}

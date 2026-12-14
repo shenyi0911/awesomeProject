@@ -200,6 +200,14 @@ func TestVersionRepoOptimisticLockActivateRollback(t *testing.T) {
 	if err := repo.ActivateVersion(ctx, "algo-1", "ver-1", `[]`); err != nil {
 		t.Fatalf("activate v1 failed: %v", err)
 	}
+	if v, _ := repo.GetByID(ctx, "ver-1"); v.Revision != rev+1 {
+		t.Fatalf("publish must not bump revision: got %d, want %d", v.Revision, rev+1)
+	}
+	// A released version must be immutable even though its revision is unchanged: the status
+	// guard in SaveFiles closes the publish-vs-upload race on its own.
+	if err := repo.SaveFiles(ctx, "ver-1", "algo-1", stale, rev+1); errs.KindOf(err) != errs.KindConflict {
+		t.Fatalf("save on released version = %v, want conflict", err)
+	}
 
 	v2 := &entity.AlgorithmVersion{
 		ID: "ver-2", AlgorithmID: "algo-1", Version: "v2",
@@ -217,6 +225,9 @@ func TestVersionRepoOptimisticLockActivateRollback(t *testing.T) {
 	if v, _ := repo.GetByID(ctx, "ver-1"); v.Status != enum.VersionStatusArchived || v.IsActive {
 		t.Fatalf("v1 after activate = %s/%v", v.Status, v.IsActive)
 	}
+	if v, _ := repo.GetByID(ctx, "ver-2"); v.Revision != 0 {
+		t.Fatalf("activate must not bump revision: got %d, want 0", v.Revision)
+	}
 
 	if err := repo.RollbackPublish(ctx, "algo-1", "ver-2", "ver-1"); err != nil {
 		t.Fatalf("rollback failed: %v", err)
@@ -226,6 +237,12 @@ func TestVersionRepoOptimisticLockActivateRollback(t *testing.T) {
 	}
 	if v, _ := repo.GetByID(ctx, "ver-1"); v.Status != enum.VersionStatusReleased || !v.IsActive {
 		t.Fatalf("v1 after rollback = %s/%v", v.Status, v.IsActive)
+	}
+	if v, _ := repo.GetByID(ctx, "ver-2"); v.Revision != 0 {
+		t.Fatalf("rollback must not bump revision: got %d, want 0", v.Revision)
+	}
+	if v, _ := repo.GetByID(ctx, "ver-1"); v.Revision != rev+1 {
+		t.Fatalf("rollback must not bump revision: got %d, want %d", v.Revision, rev+1)
 	}
 
 	// Keyset pagination on the version list.

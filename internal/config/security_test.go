@@ -29,7 +29,9 @@ fileStorage:
 	}
 }
 
-func TestLoadAllowsDebugWithoutToken(t *testing.T) {
+// Central mode requires auth.token; the local-development escape hatch is an explicit
+// sync.allowUnauthenticated opt-out instead of an empty token.
+func TestLoadAllowsDebugWithoutTokenWhenSyncOptsOut(t *testing.T) {
 	path := writeConfig(t, `
 server:
   mode: debug
@@ -40,6 +42,8 @@ fileStorage:
   s3:
     accessKey: "ak"
     secretKey: "sk"
+sync:
+  allowUnauthenticated: true
 `)
 
 	if _, err := config.Load(path); err != nil {

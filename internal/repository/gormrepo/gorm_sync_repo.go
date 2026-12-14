@@ -92,6 +92,11 @@ func deleteAlgorithmRows(tx *gorm.DB, algorithmID string) error {
 // replaceSyncedVersions rewrites the whole version set of an algorithm. Clearing the previous
 // rows first avoids conflicts with the unique (algorithm_id, version) index and the partial
 // one-active index while the snapshot is inserted.
+// Change logs are deleted on purpose: the offline deployment is a read-only mirror of the
+// central data, so local audit rows (and sessions, dropped by the caller) are discarded when
+// central data replaces them; the central node keeps the authoritative audit history.
+// TODO(ops): objects uploaded before a failed apply, and objects of versions deleted centrally,
+// become orphaned blobs that are never reclaimed; add a storage GC or a cleanup manifest later.
 func replaceSyncedVersions(tx *gorm.DB, algorithmID string, versions []entity.AlgorithmVersion) error {
 	if err := tx.Where("algorithm_id = ?", algorithmID).Delete(&dao.VersionFileModel{}).Error; err != nil {
 		return err

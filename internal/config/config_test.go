@@ -37,6 +37,8 @@ fileStorage:
   s3:
     accessKey: "${AWESOME_TEST_ACCESS_KEY}"
     secretKey: "${AWESOME_TEST_SECRET_KEY}"
+auth:
+  token: t
 `)
 
 	cfg, err := config.Load(path)
@@ -99,6 +101,8 @@ fileStorage:
   s3:
     accessKey: "ak"
     secretKey: "sk"
+auth:
+  token: t
 `)
 
 	cfg, err := config.Load(path)

@@ -17,6 +17,8 @@ fileStorage:
   s3:
     accessKey: ak
     secretKey: sk
+auth:
+  token: t
 ` + extra
 }
 
@@ -83,5 +85,25 @@ func TestInvalidDeployModeRejected(t *testing.T) {
 	_, err := config.Load(writeConfig(t, baseSyncConfig("deploy:\n  mode: edge\n")))
 	if err == nil || !strings.Contains(err.Error(), "invalid deploy.mode") {
 		t.Fatalf("Load error = %v, want invalid deploy.mode", err)
+	}
+}
+
+func TestCentralModeRequiresAuthToken(t *testing.T) {
+	raw := strings.Replace(baseSyncConfig(""), "  token: t\n", "", 1)
+	_, err := config.Load(writeConfig(t, raw))
+	if err == nil || !strings.Contains(err.Error(), "auth.token is required in central mode") {
+		t.Fatalf("Load error = %v, want missing auth.token in central mode", err)
+	}
+}
+
+func TestCentralModeAllowsUnauthenticatedOptOut(t *testing.T) {
+	raw := strings.Replace(baseSyncConfig(""), "  token: t\n", "  token: \"\"\n", 1)
+	raw += "sync:\n  allowUnauthenticated: true\n"
+	cfg, err := config.Load(writeConfig(t, raw))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Deploy.Mode != "central" || !cfg.Sync.AllowUnauthenticated {
+		t.Fatalf("Deploy/Sync = %q/%v", cfg.Deploy.Mode, cfg.Sync.AllowUnauthenticated)
 	}
 }

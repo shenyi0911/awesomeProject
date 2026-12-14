@@ -16,3 +16,6 @@ awesomeProject.exe
 
 # 本地临时脚本（commit 辅助，勿入库）
 commit-work.ps1
+
+# Office 临时锁文件（~$xxx.docx 等）
+~$*

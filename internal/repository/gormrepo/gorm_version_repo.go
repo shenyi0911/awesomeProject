@@ -85,11 +85,14 @@ func (r *gormVersionRepo) UpdateMeta(ctx context.Context, v *entity.AlgorithmVer
 	return nil
 }
 
-// SaveFiles overwrites version files; the revision check turns concurrent edits into a conflict.
+// SaveFiles overwrites version files. The revision check turns concurrent edits into a conflict,
+// and the status guard makes released/archived versions immutable at the database level: since
+// status transitions no longer bump the revision, a concurrent publish must not be able to slip
+// past an in-flight upload.
 func (r *gormVersionRepo) SaveFiles(ctx context.Context, versionID, algorithmID string, files []entity.AlgorithmFile, expectedRevision int64) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		res := tx.Model(&dao.VersionModel{}).
-			Where("id = ? AND revision = ?", versionID, expectedRevision).
+			Where("id = ? AND revision = ? AND status = ?", versionID, expectedRevision, "draft").
 			Updates(map[string]any{
 				"revision":   gorm.Expr("revision + 1"),
 				"updated_at": time.Now(),
@@ -98,7 +101,7 @@ func (r *gormVersionRepo) SaveFiles(ctx context.Context, versionID, algorithmID 
 			return res.Error
 		}
 		if res.RowsAffected == 0 {
-			return errs.New(errs.KindConflict, "version files were modified concurrently")
+			return errs.New(errs.KindConflict, "version files were modified concurrently or the version is no longer draft")
 		}
 		return saveFilesTx(tx, versionID, algorithmID, files)
 	})
@@ -313,6 +316,9 @@ func lockAlgorithm(tx *gorm.DB, algorithmID string) error {
 }
 
 // ActivateVersion archives the algorithm's other versions and marks the target released and active.
+// Revision is deliberately left untouched: it tracks only the file-set version (bumped by
+// SaveFiles), so a pure status transition does not force offline syncs to re-download unchanged
+// files. The sync comparator detects the status change independently.
 func (r *gormVersionRepo) ActivateVersion(ctx context.Context, algorithmID, versionID, parameterSpec string) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := lockAlgorithm(tx, algorithmID); err != nil {
@@ -324,7 +330,6 @@ func (r *gormVersionRepo) ActivateVersion(ctx context.Context, algorithmID, vers
 			Updates(map[string]any{
 				"status":     "archived",
 				"is_active":  false,
-				"revision":   gorm.Expr("revision + 1"),
 				"updated_at": now,
 			}).Error; err != nil {
 			return err
@@ -335,7 +340,6 @@ func (r *gormVersionRepo) ActivateVersion(ctx context.Context, algorithmID, vers
 				"status":         "released",
 				"is_active":      true,
 				"parameter_spec": parameterSpec,
-				"revision":       gorm.Expr("revision + 1"),
 				"updated_at":     now,
 			})
 		if res.Error != nil {
@@ -349,6 +353,8 @@ func (r *gormVersionRepo) ActivateVersion(ctx context.Context, algorithmID, vers
 }
 
 // RollbackPublish reverts draftVersionID to draft and optionally restores restoreVersionID.
+// Revision is left untouched for the same reason as ActivateVersion: status-only changes must
+// not look like file-set changes to the offline sync comparator.
 func (r *gormVersionRepo) RollbackPublish(ctx context.Context, algorithmID, draftVersionID, restoreVersionID string) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := lockAlgorithm(tx, algorithmID); err != nil {
@@ -360,7 +366,6 @@ func (r *gormVersionRepo) RollbackPublish(ctx context.Context, algorithmID, draf
 			Updates(map[string]any{
 				"status":     "draft",
 				"is_active":  false,
-				"revision":   gorm.Expr("revision + 1"),
 				"updated_at": now,
 			}).Error; err != nil {
 			return err
@@ -373,20 +378,19 @@ func (r *gormVersionRepo) RollbackPublish(ctx context.Context, algorithmID, draf
 			Updates(map[string]any{
 				"status":     "released",
 				"is_active":  true,
-				"revision":   gorm.Expr("revision + 1"),
 				"updated_at": now,
 			}).Error
 	})
 }
 
-// ArchiveVersion marks a version as archived and clears its active flag.
+// ArchiveVersion marks a version as archived and clears its active flag. Revision is untouched:
+// archiving does not change the file set, so offline syncs must not re-download its files.
 func (r *gormVersionRepo) ArchiveVersion(ctx context.Context, versionID string) error {
 	res := r.db.WithContext(ctx).Model(&dao.VersionModel{}).
 		Where("id = ?", versionID).
 		Updates(map[string]any{
 			"status":     "archived",
 			"is_active":  false,
-			"revision":   gorm.Expr("revision + 1"),
 			"updated_at": time.Now(),
 		})
 	if res.Error != nil {

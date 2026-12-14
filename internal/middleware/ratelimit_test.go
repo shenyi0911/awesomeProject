@@ -58,7 +58,7 @@ func TestRateLimitIsPerClientIP(t *testing.T) {
 
 func TestRateLimitSkipsProbes(t *testing.T) {
 	h := middleware.RateLimit(1000, 1)
-	for _, path := range []string{"/health", "/ready", "/metrics"} {
+	for _, path := range []string{"/health", "/ready", "/metrics", "/api/v1/sync/snapshot", "/api/v1/sync/pull"} {
 		c, w := newRateLimitCtx("10.0.0.1:1", path)
 		h(c)
 		if w.Code != http.StatusOK {

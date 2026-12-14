@@ -85,3 +85,5 @@ sync:
   token: ${SYNC_TOKEN:-}             # 中心版的 API_TOKEN
   timeout: 8m                        # 单次同步总超时，应小于 server.writeTimeout
   concurrency: 4                     # 文件下载并发数
+  # 仅本地开发放开：中心版未配置 auth.token 时同步导出接口将无鉴权暴露，默认拒绝启动
+  allowUnauthenticated: ${SYNC_ALLOW_UNAUTHENTICATED:-false}
