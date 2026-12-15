@@ -122,10 +122,11 @@ func (s *algorithmService) Register(ctx context.Context, req request.RegisterAlg
 - DB 事务提交成功后再做外部副作用（启动进程、删对象存储），失败走补偿：
 
 ```go
-if err := s.verRepo.ActivateVersion(ctx, v.AlgorithmID, v.ID, paramSpec); err != nil {
+restoreID, err := s.verRepo.ActivateVersion(ctx, v.AlgorithmID, v.ID, paramSpec, v.Revision)
+if err != nil {
 	return nil, err
 }
-// 事务已提交：启动失败必须回滚发布状态
+// 事务已提交：启动失败必须回滚发布状态；restoreID 在仓储事务内读取
 if err := s.rt.Launch(launchCtx, code); err != nil {
 	if rerr := s.RevertPublish(launchCtx, v.ID, restoreID, operator); rerr != nil { /* 记录 */ }
 	return nil, errs.Wrap(errs.KindInternal, err, "launch failed")

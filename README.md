@@ -89,7 +89,7 @@ powershell -ExecutionPolicy Bypass -File start-dev.ps1
 
 > 本地用 RustFS 容器时，默认账号为 `rustfsadmin` / `rustfsadmin`，对应 `start-rustfs-docker.ps1` 中设置的环境变量；记得同步到 `.env` 的 `S3_ACCESS_KEY` / `S3_SECRET_KEY`。
 
-算法接入规范（多语言示例）见 [docs/算法接入标准-v1.0-多语言示例.docx](docs/算法接入标准-v1.0-多语言示例.docx)；编码约定见 [CODING_STANDARDS.md](CODING_STANDARDS.md)。
+算法接入规范（多语言示例）见 [docs/算法接入标准-v1.0-多语言示例.docx](docs/算法接入标准-v1.0-多语言示例.docx)；架构边界见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，平台实例租约与 Stateful Session 所有权说明见 [docs/INSTANCE_LEASES.md](docs/INSTANCE_LEASES.md)，本轮改动与验证情况见 [docs/REFACTOR_NOTES.md](docs/REFACTOR_NOTES.md)，编码约定见 [CODING_STANDARDS.md](CODING_STANDARDS.md)。
 
 ---
 
@@ -144,7 +144,7 @@ sync:
 > 部署注意：`pull` 是同步长请求（最长 `sync.timeout`，默认 8m），反向代理需要放行——
 > 例如 nginx 的 `proxy_read_timeout` / `proxy_send_timeout` 需 ≥ 600s，否则连接被中间截断。
 > 每个算法内部的写入是原子的，但整个 pull 不是：被截断时已完成的算法会保留、未完成的
-> 下次同步自动补齐。快照目前全量生成（内存 + 每算法一次查询），规模增大后再考虑分页。
+> 下次同步自动补齐。快照目前全量生成（内存组装 + 批量查询版本与文件元数据），规模增大后再考虑分页或流式传输。
 
 ```json
 {
@@ -267,7 +267,7 @@ sync:
 | 指标 | `GET /metrics`（Prometheus 文本格式，鉴权中间件放行） |
 
 执行接口保持既有路径以兼容前端；调用前会做「最新版本必须为 released」的发布闸门校验。
-有状态算法通过 `X-Session-Id` 复用会话，首次调用由平台 mint 并回写响应头/响应体；同一会话的并发调用在平台侧串行执行。
+有状态算法通过 `X-Session-Id` 复用会话，首次调用由平台 mint 并回写响应头/响应体；同一会话的并发调用在平台侧串行执行；解析时会重新校验数据库中的会话状态，续期采用带状态与过期时间条件的原子更新，避免陈旧读取复活已关闭或已过期会话。
 
 列表接口（算法 `getByList`、版本列表、版本 changelog）支持 keyset 游标翻页：请求可带可选参数
 `afterId`（上一页返回的 `nextId`），服务端按 `(created_at, id)` 严格向后查找，避免深 offset
@@ -327,7 +327,7 @@ PostgreSQL 下启动时会自动创建 `pg_trgm` 扩展与算法名称/代码、
 - **删除**：删除算法时同步清理其会话记录与暂存目录；数据库层禁止删除仍有活跃已发布版本的算法。
 - **运行时**：启动时按有限并发（4）拉起已发布算法并带指数退避重试；进程异常退出按 `runtime.maxRestarts` 自动重启（线性退避）；发布成功后清理旧版本暂存目录；算法与 daprd 日志按实例写入 `workspace/<code>/logs/instance-*.log`（保留最近 10 个），不再混入平台 stdout；算法进程只继承白名单环境变量，不会拿到数据库/对象存储/API 凭据；Linux 下按进程组回收整棵进程树。
 - **文件**：按版本独立存储于 S3 兼容对象存储；上传路径会校验并禁止绝对路径与 `..`；文件集合修改使用 revision 乐观锁，避免并发覆盖；批量下载流式打包并净化 zip 条目名。
-- **会话**：有状态会话续期按 `session.touchInterval` 降频写库；同一会话的调用串行化是进程内的（keyed mutex），多副本部署时需自行加分布式锁或保持编排层单实例运行。
+- **会话**：有状态会话解析会重新校验持久化状态；续期使用 `status=active AND expires_at > now` 条件更新，防止陈旧读取复活已关闭或已过期会话。续期仍按 `session.touchInterval` 降频写库；同一会话的调用串行化是进程内的（keyed mutex）。有状态算法多副本部署还需要 Runtime 所有者亲和/状态恢复机制，单独增加分布式锁并不足以保证会话状态一致，详见 [`docs/SESSION_SCALING.md`](docs/SESSION_SCALING.md)。
 - **删除**：删除版本时同步清理对象存储中的文件对象（best-effort，存储失败只会留下孤儿对象）。
 - **审计**：创建/编辑/发布/归档/文件变更写入 `version_change_logs`（只读操作不再写审计）。
 
@@ -335,13 +335,21 @@ PostgreSQL 下启动时会自动创建 `pg_trgm` 扩展与算法名称/代码、
 
 ## 开发与测试
 
-```bash
-gofmt -l .                 # 输出非空即有文件未格式化
-go build ./...
-go vet ./...
-go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
-go test -race ./...
+Windows PowerShell 可直接运行统一验证脚本：
+
+```powershell
+.\scripts\verify.ps1 -GoExe "C:\Program Files\Go\bin\go.exe"
 ```
+
+脚本依次执行 `gofmt` 检查、`go vet ./...`、`go test ./...` 和 `go build ./...`。
+若已安装支持 CGO 的 C 编译器，可额外执行竞态检测：
+
+```powershell
+$env:CGO_ENABLED = "1"
+.\scripts\verify.ps1 -GoExe "C:\Program Files\Go\bin\go.exe" -Race
+```
+
+Linux CI 还会运行 `staticcheck`、`govulncheck` 与 `go test -race ./...`。
 
 集成测试使用独立的临时数据库，只有设置 `TEST_DSN` 时才运行（未设置则整体跳过，普通单测不受影响）：
 
@@ -368,3 +376,21 @@ CI（`.github/workflows/ci.yml`）在 Linux 上执行：`go mod tidy` 一致性�
 | 调用返回 502 | 算法响应超过 `runtime.maxResponseBytes`，或 Dapr/算法进程异常 |
 | 调用返回 429 | 同会话调用串行等待超过 `session.lockWait`，或触发 `server.rateLimit` |
 | 上传大文件失败 | 调整 `maxUploadBodyBytes` / `maxFileBytes`，并确认反向代理的 body 限制 |
+
+
+### 多实例 Session 路由（v17）
+
+平台实例通过 `platform_instances` 数据库租约注册身份与 fencing generation。每个节点必须设置唯一、可被其他节点直接访问的 `instance.advertiseURL`（环境变量 `INSTANCE_ADVERTISE_URL`），例如 `http://10.0.0.11:8080`；不要填写 `localhost`，也不要填写会把请求分发给其他实例的负载均衡地址。所有节点还必须设置相同且至少 32 字节的 `CLUSTER_HMAC_SECRET`；启用该密钥时，启动配置会强制要求 `instance.advertiseURL`。地址必须是根路径 HTTP(S) URL，不能带路径前缀、查询参数或片段。
+
+对于携带已有 `X-Session-Id` 的有状态算法调用，平台会只读查询 Session owner，按 `instance_id + generation` 查找有效租约，并将请求一次性签名转发到 owner 的 `advertiseURL`。接收端通过 HMAC 验证后走本地执行路径，重新验证 Session 所有权和租约，不会再次转发。首个不带 Session ID 的请求仍在接收节点创建 Session；无状态调用仍在当前节点执行。
+
+转发不做自动重试。网络超时可能发生在 owner 已经执行之后，客户端无法确定操作是否完成；对非幂等操作不要盲目重放。owner 租约失效后不会自动迁移进程内状态，客户端需要重新创建 Session。内部请求上限为 12 MiB（适配默认 8 MiB 公共请求的 Base64 扩张），内部响应上限为 48 MiB（适配默认 32 MiB 算法响应）。详细部署约束见 `docs/SESSION_ROUTING_READINESS.md`、`docs/INTERNAL_INVOKE_ENDPOINT.md` 和 `docs/INTERNAL_TRANSPORT_SECURITY.md`。
+
+
+### Instance lease lifecycle
+
+The instance lease heartbeat is bound to the process-lifetime context. Do not bind it to
+the startup timeout context: once startup initialization completes, that context may expire
+and silently stop heartbeats while the HTTP server remains running. The application starts
+the lease manager with its long-lived lifecycle context and releases the lease during graceful
+shutdown.

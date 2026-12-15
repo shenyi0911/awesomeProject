@@ -19,3 +19,6 @@ commit-work.ps1
 
 # Office 临时锁文件（~$xxx.docx 等）
 ~$*
+
+# 本地数据库备份
+/backup/
