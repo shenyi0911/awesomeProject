@@ -32,8 +32,8 @@ type AlgorithmRepository interface {
 }
 
 // VersionRepository is the port for version persistence.
-// Metadata updates and file persistence are separated; status transitions are performed
-// atomically by ActivateVersion and ArchiveVersion.
+// Metadata updates and file persistence are separated; lifecycle writes are serialized
+// per algorithm and guarded by expected source states in the repository transaction.
 type VersionRepository interface {
 	Create(ctx context.Context, version *entity.AlgorithmVersion) error
 	UpdateMeta(ctx context.Context, version *entity.AlgorithmVersion) error
@@ -45,12 +45,14 @@ type VersionRepository interface {
 	ListByAlgorithm(ctx context.Context, algorithmID string, filter request.VersionFilter) ([]entity.AlgorithmVersion, int, error)
 	// ListAllByAlgorithm returns all versions of an algorithm without pagination (used by internal rules and stats).
 	ListAllByAlgorithm(ctx context.Context, algorithmID string) ([]entity.AlgorithmVersion, error)
+	// ListAllByAlgorithms loads versions and their files for multiple algorithms in one batch.
+	ListAllByAlgorithms(ctx context.Context, algorithmIDs []string) ([]entity.AlgorithmVersion, error)
 	// GetFile returns one version file by its version and relative name (used by the sync export API).
 	GetFile(ctx context.Context, versionID, name string) (*entity.AlgorithmFile, error)
 	GetActiveByAlgorithm(ctx context.Context, algorithmID string) (*entity.AlgorithmVersion, error)
-	// ActivateVersion archives the other versions of the algorithm and marks the target
-	// version as released and active, all within one transaction.
-	ActivateVersion(ctx context.Context, algorithmID, versionID, parameterSpec string) error
+	// ActivateVersion atomically publishes the target only if its file revision still matches
+	// the preflight revision; it returns the previous active version ID for compensation.
+	ActivateVersion(ctx context.Context, algorithmID, versionID, parameterSpec string, expectedRevision int64) (previousActiveVersionID string, err error)
 	// RollbackPublish reverts draftVersionID to draft and, when set, restores restoreVersionID
 	// to released and active, all within one transaction.
 	RollbackPublish(ctx context.Context, algorithmID, draftVersionID, restoreVersionID string) error
@@ -69,6 +71,13 @@ type InfoRepository interface {
 	GetStats(ctx context.Context) (entity.DashboardStats, error)
 }
 
+// SessionExecutionGuard serializes stateful algorithm calls for the same session.
+// Implementations may be process-local or distributed; callers must not assume
+// cross-instance guarantees unless the configured adapter provides them.
+type SessionExecutionGuard interface {
+	Acquire(ctx context.Context, sessionID string) (release func(), err error)
+}
+
 // SessionRepository is the port for session persistence.
 type SessionRepository interface {
 	Create(ctx context.Context, s *entity.Session) error
@@ -76,6 +85,9 @@ type SessionRepository interface {
 	// sessions; otherwise it returns entity.ErrTooMany.
 	CreateLimited(ctx context.Context, s *entity.Session, limit int) error
 	Get(ctx context.Context, sessionID string) (*entity.Session, error)
+	// ValidateActive verifies that a session is still active and unexpired at the given time.
+	ValidateActive(ctx context.Context, sessionID string, now time.Time) error
+	// Touch renews an active, unexpired session atomically; expired/closed sessions are rejected.
 	Touch(ctx context.Context, sessionID string, now, expiresAt time.Time) error
 	Delete(ctx context.Context, sessionID string) error
 	// DeleteByCode removes every session of an algorithm (used when the algorithm is deleted).

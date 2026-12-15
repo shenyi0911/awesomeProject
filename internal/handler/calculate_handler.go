@@ -1,13 +1,18 @@
 package handler
 
 import (
+	"bytes"
+	"encoding/json"
 	"io"
+	"mime"
+	"net/http"
 	"regexp"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 
 	"algorithm-platform/internal/app"
+	"algorithm-platform/internal/cluster"
 	"algorithm-platform/pkg/response"
 )
 
@@ -104,4 +109,50 @@ func (h *CalculateHandler) Contract(c *gin.Context) {
 		"capabilities": capabilities,
 		"methods":      methods,
 	})
+}
+
+// InternalInvoke accepts a signed node-to-node invocation. The receiver deliberately
+// calls the local-only application path: SessionService.Resolve and CheckLease re-check
+// authoritative ownership and fencing before the local Runtime can execute. It never forwards.
+func (h *CalculateHandler) InternalInvoke(c *gin.Context) {
+	var req struct {
+		Code      string `json:"code"`
+		Method    string `json:"method"`
+		SessionID string `json:"sessionId"`
+		Body      []byte `json:"body"`
+	}
+	mediaType, _, mediaErr := mime.ParseMediaType(c.GetHeader("Content-Type"))
+	if mediaErr != nil || mediaType != "application/json" {
+		c.JSON(http.StatusUnsupportedMediaType, gin.H{"error": "internal invocation requires application/json"})
+		return
+	}
+	// Read limit+1 bytes through MaxBytesReader so oversized trailing whitespace or a
+	// chunked request cannot be mistaken for clean EOF by the JSON decoder.
+	body, readErr := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, cluster.DefaultMaxBody))
+	if readErr != nil {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "internal invocation body exceeds limit"})
+		return
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil || req.SessionID == "" || !validInvokeName(req.Code) || !validInvokeName(req.Method) || req.Method == "metadata" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid internal invocation"})
+		return
+	}
+	// Reject trailing JSON values instead of silently accepting an ambiguous signed payload.
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid internal invocation"})
+		return
+	}
+	result, err := h.inv.InvokeLocal(c.Request.Context(), req.Code, req.Method, req.Body, req.SessionID)
+	if err != nil {
+		respondError(c, err)
+		return
+	}
+	if result == nil || result.SessionID != req.SessionID || result.Status < 100 || result.Status > 599 {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "local invocation returned an invalid result"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"body": result.Body, "status": result.Status, "sessionId": result.SessionID})
 }

@@ -9,10 +9,16 @@ import (
 	"algorithm-platform/internal/domain/enum"
 )
 
+type healthyLease struct{}
+
+func (healthyLease) Healthy(context.Context) bool { return true }
+
 // fakeSessionRepo implements port.SessionRepository for session service tests.
 type fakeSessionRepo struct {
-	sess       *entity.Session
-	touchCalls int
+	sess          *entity.Session
+	touchCalls    int
+	validateCalls int
+	validateErr   error
 }
 
 func (f *fakeSessionRepo) Create(_ context.Context, s *entity.Session) error { f.sess = s; return nil }
@@ -25,6 +31,10 @@ func (f *fakeSessionRepo) Get(_ context.Context, _ string) (*entity.Session, err
 		return nil, entity.ErrNotFound
 	}
 	return f.sess, nil
+}
+func (f *fakeSessionRepo) ValidateActive(_ context.Context, _ string, _ time.Time) error {
+	f.validateCalls++
+	return f.validateErr
 }
 func (f *fakeSessionRepo) Touch(_ context.Context, _ string, now, expiresAt time.Time) error {
 	f.touchCalls++
@@ -88,5 +98,98 @@ func TestResolveTouchEveryRequestWithoutInterval(t *testing.T) {
 	}
 	if repo.touchCalls != 2 {
 		t.Fatalf("touchCalls = %d, want 2 when throttling is disabled", repo.touchCalls)
+	}
+}
+
+func TestResolveRevalidatesPersistedSessionState(t *testing.T) {
+	repo := &fakeSessionRepo{sess: newTestSession(time.Now()), validateErr: entity.ErrInactive}
+	svc := NewSessionService(repo, time.Hour, 0, time.Minute)
+	if _, _, err := svc.Resolve(context.Background(), "demo", "sess-1"); err != entity.ErrInactive {
+		t.Fatalf("Resolve error = %v, want ErrInactive", err)
+	}
+	if repo.validateCalls != 1 {
+		t.Fatalf("ValidateActive calls = %d, want 1", repo.validateCalls)
+	}
+	if repo.touchCalls != 0 {
+		t.Fatalf("Touch calls = %d, want 0 for inactive session", repo.touchCalls)
+	}
+}
+
+func TestOwnedSessionPinsNewSessionToInstanceGeneration(t *testing.T) {
+	repo := &fakeSessionRepo{}
+	svc := NewOwnedSessionService(repo, time.Hour, 0, time.Minute, "node-a", 7, healthyLease{})
+	sess, created, err := svc.Resolve(context.Background(), "demo", "")
+	if err != nil || !created {
+		t.Fatalf("Resolve() = (%v, %v), want created session", sess, err)
+	}
+	if sess.OwnerInstanceID != "node-a" || sess.OwnerGeneration != 7 {
+		t.Fatalf("owner = %q/%d, want node-a/7", sess.OwnerInstanceID, sess.OwnerGeneration)
+	}
+}
+
+func TestOwnedSessionRejectsDifferentInstanceGeneration(t *testing.T) {
+	repo := &fakeSessionRepo{sess: newTestSession(time.Now())}
+	repo.sess.OwnerInstanceID, repo.sess.OwnerGeneration = "node-a", 7
+	svc := NewOwnedSessionService(repo, time.Hour, 0, time.Minute, "node-b", 8, healthyLease{})
+	if _, _, err := svc.Resolve(context.Background(), "demo", "sess-1"); err != entity.ErrWrongOwner {
+		t.Fatalf("Resolve() error = %v, want ErrWrongOwner", err)
+	}
+}
+
+type unhealthyLease struct{}
+
+func (unhealthyLease) Healthy(context.Context) bool { return false }
+
+func TestOwnedSessionRejectsWorkAfterLeaseLoss(t *testing.T) {
+	repo := &fakeSessionRepo{sess: newTestSession(time.Now())}
+	repo.sess.OwnerInstanceID, repo.sess.OwnerGeneration = "node-a", 7
+	svc := NewOwnedSessionService(repo, time.Hour, 0, time.Minute, "node-a", 7, unhealthyLease{})
+	if _, _, err := svc.Resolve(context.Background(), "demo", "sess-1"); err != entity.ErrInstanceLeaseLost {
+		t.Fatalf("Resolve() error = %v, want ErrInstanceLeaseLost", err)
+	}
+}
+
+func TestOwnedSessionRejectsLegacyUnownedSession(t *testing.T) {
+	repo := &fakeSessionRepo{sess: newTestSession(time.Now())}
+	svc := NewOwnedSessionService(repo, time.Hour, 0, time.Minute, "node-a", 7, healthyLease{})
+	if _, _, err := svc.Resolve(context.Background(), "demo", "sess-1"); err != entity.ErrUnownedSession {
+		t.Fatalf("Resolve() error = %v, want ErrUnownedSession", err)
+	}
+}
+
+func TestCheckLeaseRejectsLostOwnership(t *testing.T) {
+	svc := NewOwnedSessionService(&fakeSessionRepo{}, time.Hour, 0, time.Minute, "node-a", 7, unhealthyLease{})
+	if err := svc.CheckLease(context.Background()); err != entity.ErrInstanceLeaseLost {
+		t.Fatalf("CheckLease() = %v, want ErrInstanceLeaseLost", err)
+	}
+}
+
+func TestInspectOwnerIsReadOnlyAndDoesNotRequireLocalOwnership(t *testing.T) {
+	repo := &fakeSessionRepo{sess: newTestSession(time.Now())}
+	repo.sess.OwnerInstanceID, repo.sess.OwnerGeneration = "node-a", 7
+	svc := NewOwnedSessionService(repo, time.Hour, 0, time.Minute, "node-b", 8, unhealthyLease{})
+	sess, err := svc.InspectOwner(context.Background(), "demo", "sess-1")
+	if err != nil {
+		t.Fatalf("InspectOwner() error = %v", err)
+	}
+	if sess.OwnerInstanceID != "node-a" || sess.OwnerGeneration != 7 {
+		t.Fatalf("owner = %q/%d, want node-a/7", sess.OwnerInstanceID, sess.OwnerGeneration)
+	}
+	if repo.touchCalls != 0 {
+		t.Fatalf("InspectOwner touched session %d times", repo.touchCalls)
+	}
+	if repo.validateCalls != 1 {
+		t.Fatalf("ValidateActive calls = %d, want 1", repo.validateCalls)
+	}
+}
+
+func TestInspectOwnerRejectsCodeMismatchAndLegacySession(t *testing.T) {
+	repo := &fakeSessionRepo{sess: newTestSession(time.Now())}
+	svc := NewSessionService(repo, time.Hour, 0, time.Minute)
+	if _, err := svc.InspectOwner(context.Background(), "other", "sess-1"); err != entity.ErrCodeMismatch {
+		t.Fatalf("code mismatch error = %v", err)
+	}
+	if _, err := svc.InspectOwner(context.Background(), "demo", "sess-1"); err != entity.ErrUnownedSession {
+		t.Fatalf("unowned error = %v", err)
 	}
 }

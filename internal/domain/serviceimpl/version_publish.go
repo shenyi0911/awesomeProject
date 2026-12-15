@@ -18,7 +18,10 @@ import (
 )
 
 // launchTimeout bounds file download, dependency installation and health checks.
-const launchTimeout = 5 * time.Minute
+const (
+	launchTimeout   = 5 * time.Minute
+	rollbackTimeout = 30 * time.Second
+)
 
 // Publish transitions a draft version to released and launches the algorithm process.
 // Only one version per algorithm can be released; other non-archived versions are archived in the
@@ -62,16 +65,10 @@ func (s *versionService) Publish(ctx context.Context, id string, operator string
 	if err != nil {
 		return nil, err
 	}
-	// Record the currently active version so it can be restored if the launch fails.
-	restoreID := ""
-	for i := range all {
-		if all[i].ID != v.ID && all[i].IsActive {
-			restoreID = all[i].ID
-			break
-		}
-	}
-	// Atomic transition: archive other versions and mark this one released and active.
-	if err := s.verRepo.ActivateVersion(ctx, v.AlgorithmID, v.ID, paramSpec); err != nil {
+	// The repository captures the previous active version under the same algorithm-row
+	// lock that performs the transition, so rollback never relies on a stale preflight read.
+	restoreID, err := s.verRepo.ActivateVersion(ctx, v.AlgorithmID, v.ID, paramSpec, v.Revision)
+	if err != nil {
 		return nil, err
 	}
 
@@ -93,9 +90,13 @@ func (s *versionService) Publish(ctx context.Context, id string, operator string
 	defer cancel()
 	if err := s.rt.Launch(launchCtx, code); err != nil {
 		logger.Error("launch after publish failed; rolling back publish", "code", code, "version", v.ID, "error", err)
-		if rerr := s.RevertPublish(launchCtx, v.ID, restoreID, operator); rerr != nil {
+		// The launch context may already be expired (for example, after the full health-check
+		// timeout). Rollback is a separate recovery operation and must get its own budget.
+		rollbackCtx, cancelRollback := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+		if rerr := s.RevertPublish(rollbackCtx, v.ID, restoreID, operator); rerr != nil {
 			logger.Error("rollback publish status failed", "version", v.ID, "error", rerr)
 		}
+		cancelRollback()
 		s.rt.InvalidateRelease(code)
 		if restoreID != "" {
 			// Bring the restored released version back up so invocations do not stay degraded
@@ -108,8 +109,11 @@ func (s *versionService) Publish(ctx context.Context, id string, operator string
 			cancelRelaunch()
 		} else {
 			// No previously released version: kill any process auto-restarted during the failed
-			// launch, avoiding a running but unpublished instance.
-			s.rt.MaybeKill(launchCtx, code)
+			// launch, avoiding a running but unpublished instance. Cleanup must not inherit an
+			// already-expired launch deadline.
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+			s.rt.MaybeKill(cleanupCtx, code)
+			cancelCleanup()
 		}
 		return nil, errs.Wrap(errs.KindBadGateway, err, "publish failed: algorithm process launch failed; rolled back")
 	}

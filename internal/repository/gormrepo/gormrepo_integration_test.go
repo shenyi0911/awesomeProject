@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"sync"
 	"testing"
 	"time"
 
@@ -80,7 +81,7 @@ func testDSN(adminDSN string) string {
 
 func resetTables(t *testing.T) {
 	t.Helper()
-	stmt := `TRUNCATE version_change_logs, version_files, algorithm_versions, algorithms, algorithm_sessions RESTART IDENTITY CASCADE`
+	stmt := `TRUNCATE version_change_logs, version_files, algorithm_versions, algorithms, algorithm_sessions, platform_instances RESTART IDENTITY CASCADE`
 	if err := testDB.Exec(stmt).Error; err != nil {
 		t.Fatalf("reset tables failed: %v", err)
 	}
@@ -157,6 +158,89 @@ func versionFilterOf(afterID string) request.VersionFilter {
 	return request.VersionFilter{AfterID: afterID, Limit: 2}
 }
 
+// TestVersionRepoListAllByAlgorithms loads versions and their file metadata in one batch.
+func TestVersionRepoListAllByAlgorithms(t *testing.T) {
+	resetTables(t)
+	ctx := context.Background()
+	now := time.Now()
+	newAlgorithm(t, "algo-1", "demo-1", now)
+	newAlgorithm(t, "algo-2", "demo-2", now)
+	repo := NewGORMVersionRepository(testDB)
+
+	for _, version := range []*entity.AlgorithmVersion{
+		{ID: "ver-1", AlgorithmID: "algo-1", Version: "v1", Status: enum.VersionStatusArchived, CreatedAt: now, UpdatedAt: now,
+			Files: []entity.AlgorithmFile{{Name: "main.py", Path: "versions/ver-1/main.py", Size: 10}}},
+		{ID: "ver-2", AlgorithmID: "algo-1", Version: "v2", Status: enum.VersionStatusArchived, CreatedAt: now.Add(time.Second), UpdatedAt: now,
+			Files: []entity.AlgorithmFile{{Name: "main.py", Path: "versions/ver-2/main.py", Size: 20}}},
+		{ID: "ver-3", AlgorithmID: "algo-2", Version: "v1", Status: enum.VersionStatusDraft, CreatedAt: now, UpdatedAt: now,
+			Files: []entity.AlgorithmFile{{Name: "main.py", Path: "versions/ver-3/main.py", Size: 30}}},
+	} {
+		if err := repo.Create(ctx, version); err != nil {
+			t.Fatalf("create %s: %v", version.ID, err)
+		}
+	}
+
+	got, err := repo.ListAllByAlgorithms(ctx, []string{"algo-2", "algo-1", "algo-1"})
+	if err != nil {
+		t.Fatalf("ListAllByAlgorithms() error = %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("got %d versions, want 3", len(got))
+	}
+	if got[0].AlgorithmID != "algo-1" || got[0].ID != "ver-2" || got[1].ID != "ver-1" || got[2].AlgorithmID != "algo-2" {
+		t.Fatalf("version order = %v, want algo-1 newest-first then algo-2", versionIDs(got))
+	}
+	for _, version := range got {
+		if len(version.Files) != 1 || version.Files[0].Size == 0 {
+			t.Fatalf("version %s files = %+v, want its file metadata", version.ID, version.Files)
+		}
+	}
+}
+
+// TestVersionRepoConcurrentDraftCreation verifies that the per-algorithm row lock
+// serializes concurrent draft creation even on databases without partial unique indexes.
+func TestVersionRepoConcurrentDraftCreation(t *testing.T) {
+	resetTables(t)
+	ctx := context.Background()
+	now := time.Now()
+	newAlgorithm(t, "algo-1", "demo-1", now)
+	repo := NewGORMVersionRepository(testDB)
+
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	var wg sync.WaitGroup
+	for i := 1; i <= 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			v := &entity.AlgorithmVersion{
+				ID: fmt.Sprintf("ver-%d", i), AlgorithmID: "algo-1", Version: fmt.Sprintf("v%d", i),
+				Status: enum.VersionStatusDraft, CreatedAt: now, UpdatedAt: now,
+			}
+			results <- repo.Create(ctx, v)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	succeeded, conflicted := 0, 0
+	for err := range results {
+		switch {
+		case err == nil:
+			succeeded++
+		case errs.KindOf(err) == errs.KindConflict:
+			conflicted++
+		default:
+			t.Fatalf("unexpected create error: %v", err)
+		}
+	}
+	if succeeded != 1 || conflicted != 1 {
+		t.Fatalf("concurrent draft creates: succeeded=%d conflicted=%d, want 1/1", succeeded, conflicted)
+	}
+}
+
 // TestVersionRepoOptimisticLockActivateRollback exercises the transactional status transitions.
 func TestVersionRepoOptimisticLockActivateRollback(t *testing.T) {
 	resetTables(t)
@@ -175,6 +259,13 @@ func TestVersionRepoOptimisticLockActivateRollback(t *testing.T) {
 	}
 	if err := repo.Create(ctx, v1); err != nil {
 		t.Fatalf("create version failed: %v", err)
+	}
+	duplicateDraft := &entity.AlgorithmVersion{
+		ID: "ver-duplicate-draft", AlgorithmID: "algo-1", Version: "v2",
+		Status: enum.VersionStatusDraft, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := repo.Create(ctx, duplicateDraft); errs.KindOf(err) != errs.KindConflict {
+		t.Fatalf("creating a second draft = %v, want conflict", err)
 	}
 
 	got, err := repo.GetByID(ctx, "ver-1")
@@ -196,9 +287,17 @@ func TestVersionRepoOptimisticLockActivateRollback(t *testing.T) {
 		t.Fatalf("after save revision/files = %d/%d", got.Revision, len(got.Files))
 	}
 
-	// Publishing v1 makes room for a new draft (the schema enforces one draft per algorithm).
-	if err := repo.ActivateVersion(ctx, "algo-1", "ver-1", `[]`); err != nil {
-		t.Fatalf("activate v1 failed: %v", err)
+	// A file upload that completes after the publish preflight must invalidate that preflight.
+	if _, err := repo.ActivateVersion(ctx, "algo-1", "ver-1", `[]`, rev); errs.KindOf(err) != errs.KindConflict {
+		t.Fatalf("publish with stale file revision = %v, want conflict", err)
+	}
+	if v, _ := repo.GetByID(ctx, "ver-1"); v.Status != enum.VersionStatusDraft || v.Revision != rev+1 {
+		t.Fatalf("stale publish must leave draft unchanged: status/revision=%s/%d", v.Status, v.Revision)
+	}
+
+	// Publishing v1 makes room for a new draft (the repository enforces one draft per algorithm).
+	if previous, err := repo.ActivateVersion(ctx, "algo-1", "ver-1", `[]`, rev+1); err != nil || previous != "" {
+		t.Fatalf("activate v1 previous=%q err=%v; want empty fallback", previous, err)
 	}
 	if v, _ := repo.GetByID(ctx, "ver-1"); v.Revision != rev+1 {
 		t.Fatalf("publish must not bump revision: got %d, want %d", v.Revision, rev+1)
@@ -216,8 +315,8 @@ func TestVersionRepoOptimisticLockActivateRollback(t *testing.T) {
 	if err := repo.Create(ctx, v2); err != nil {
 		t.Fatalf("create v2 failed: %v", err)
 	}
-	if err := repo.ActivateVersion(ctx, "algo-1", "ver-2", `[]`); err != nil {
-		t.Fatalf("activate failed: %v", err)
+	if previous, err := repo.ActivateVersion(ctx, "algo-1", "ver-2", `[]`, 0); err != nil || previous != "ver-1" {
+		t.Fatalf("activate previous=%q err=%v; want ver-1", previous, err)
 	}
 	if v, _ := repo.GetByID(ctx, "ver-2"); v.Status != enum.VersionStatusReleased || !v.IsActive {
 		t.Fatalf("v2 after activate = %s/%v", v.Status, v.IsActive)
@@ -225,10 +324,19 @@ func TestVersionRepoOptimisticLockActivateRollback(t *testing.T) {
 	if v, _ := repo.GetByID(ctx, "ver-1"); v.Status != enum.VersionStatusArchived || v.IsActive {
 		t.Fatalf("v1 after activate = %s/%v", v.Status, v.IsActive)
 	}
+	if _, err := repo.ActivateVersion(ctx, "algo-1", "ver-1", `[]`, rev+1); errs.KindOf(err) != errs.KindConflict {
+		t.Fatalf("publishing an archived version = %v, want conflict", err)
+	}
 	if v, _ := repo.GetByID(ctx, "ver-2"); v.Revision != 0 {
 		t.Fatalf("activate must not bump revision: got %d, want 0", v.Revision)
 	}
 
+	if err := repo.RollbackPublish(ctx, "algo-1", "ver-2", "missing-restore"); errs.KindOf(err) != errs.KindConflict {
+		t.Fatalf("rollback with a missing restore version = %v, want conflict", err)
+	}
+	if v, _ := repo.GetByID(ctx, "ver-2"); v.Status != enum.VersionStatusReleased || !v.IsActive {
+		t.Fatalf("failed rollback must be atomic; v2 status/active=%s/%v", v.Status, v.IsActive)
+	}
 	if err := repo.RollbackPublish(ctx, "algo-1", "ver-2", "ver-1"); err != nil {
 		t.Fatalf("rollback failed: %v", err)
 	}
@@ -237,6 +345,9 @@ func TestVersionRepoOptimisticLockActivateRollback(t *testing.T) {
 	}
 	if v, _ := repo.GetByID(ctx, "ver-1"); v.Status != enum.VersionStatusReleased || !v.IsActive {
 		t.Fatalf("v1 after rollback = %s/%v", v.Status, v.IsActive)
+	}
+	if err := repo.RollbackPublish(ctx, "algo-1", "ver-2", "ver-1"); errs.KindOf(err) != errs.KindConflict {
+		t.Fatalf("rolling back a non-released version = %v, want conflict", err)
 	}
 	if v, _ := repo.GetByID(ctx, "ver-2"); v.Revision != 0 {
 		t.Fatalf("rollback must not bump revision: got %d, want 0", v.Revision)
@@ -277,7 +388,7 @@ func TestSessionRepoQuotaAndLifecycle(t *testing.T) {
 	mk := func(id string, expires time.Time) *entity.Session {
 		return &entity.Session{
 			SessionID: id, AlgorithmCode: "demo-1", Status: enum.StatusActive,
-			RequestCount: 1, CreatedAt: now, ExpiresAt: expires, LastActiveAt: now,
+			RequestCount: 1, CreatedAt: now, ExpiresAt: expires, LastActiveAt: now, OwnerInstanceID: "node-a", OwnerGeneration: 3,
 		}
 	}
 	if err := repo.CreateLimited(ctx, mk("sess-1", now.Add(time.Hour)), 1); err != nil {
@@ -287,11 +398,17 @@ func TestSessionRepoQuotaAndLifecycle(t *testing.T) {
 		t.Fatalf("second CreateLimited = %v, want ErrTooMany", err)
 	}
 
+	if err := repo.ValidateActive(ctx, "sess-1", now); err != nil {
+		t.Fatalf("ValidateActive failed: %v", err)
+	}
 	if err := repo.Touch(ctx, "sess-1", now.Add(time.Minute), now.Add(2*time.Hour)); err != nil {
 		t.Fatalf("touch failed: %v", err)
 	}
+	if err := repo.Touch(ctx, "sess-1", now.Add(3*time.Hour), now.Add(4*time.Hour)); !errors.Is(err, entity.ErrExpired) {
+		t.Fatalf("touch of expired session = %v, want ErrExpired", err)
+	}
 	sess, err := repo.Get(ctx, "sess-1")
-	if err != nil || sess.RequestCount != 2 {
+	if err != nil || sess.RequestCount != 2 || sess.OwnerInstanceID != "node-a" || sess.OwnerGeneration != 3 {
 		t.Fatalf("Get after touch = %+v, %v", sess, err)
 	}
 
@@ -329,6 +446,9 @@ func TestLatestReleasedVersionJoin(t *testing.T) {
 	if err := repo.ArchiveVersion(ctx, "ver-1"); err != nil {
 		t.Fatalf("archive failed: %v", err)
 	}
+	if err := repo.ArchiveVersion(ctx, "ver-1"); errs.KindOf(err) != errs.KindConflict {
+		t.Fatalf("archiving an already archived version = %v, want conflict", err)
+	}
 	if id, _, status, err := repo.LatestReleasedVersion(ctx, "demo-1"); err != nil || id != "" || status != "" {
 		t.Fatalf("LatestReleasedVersion after archive = (%q,%q), %v; want empty", id, status, err)
 	}
@@ -348,4 +468,57 @@ func versionIDs(list []entity.AlgorithmVersion) []string {
 		out[i] = v.ID
 	}
 	return out
+}
+
+func TestInstanceLeaseFencing(t *testing.T) {
+	resetTables(t)
+	ctx := context.Background()
+	repo := NewGORMInstanceLeaseRepository(testDB)
+	lease := &entity.PlatformInstanceLease{InstanceID: "node-test", OwnerToken: "owner-one", AdvertiseURL: "http://node-test:8080"}
+	if err := repo.Claim(ctx, lease, 200*time.Millisecond); err != nil {
+		t.Fatalf("initial claim: %v", err)
+	}
+	firstGeneration := lease.Generation
+	lease.AdvertiseURL = "http://node-test:8080"
+	active, err := repo.GetActive(ctx, "node-test", lease.Generation)
+	if err != nil {
+		t.Fatalf("lookup active instance: %v", err)
+	}
+	if active.AdvertiseURL != "http://node-test:8080" {
+		t.Fatalf("active endpoint = %q", active.AdvertiseURL)
+	}
+	if active.OwnerToken != "" {
+		t.Fatal("directory lookup must not expose owner token")
+	}
+	listed, err := repo.ListActive(ctx)
+	if err != nil {
+		t.Fatalf("list active instances: %v", err)
+	}
+	if len(listed) != 1 || listed[0].InstanceID != "node-test" {
+		t.Fatalf("active directory = %+v", listed)
+	}
+	if firstGeneration < 1 {
+		t.Fatalf("generation = %d", firstGeneration)
+	}
+	other := &entity.PlatformInstanceLease{InstanceID: "node-test", OwnerToken: "owner-two"}
+	if err := repo.Claim(ctx, other, time.Minute); !errors.Is(err, ErrInstanceAlreadyLeased) {
+		t.Fatalf("concurrent claim = %v, want ErrInstanceAlreadyLeased", err)
+	}
+	if err := repo.Renew(ctx, "node-test", "owner-one", firstGeneration, 200*time.Millisecond); err != nil {
+		t.Fatalf("current owner renew: %v", err)
+	}
+	time.Sleep(250 * time.Millisecond)
+	if err := repo.Claim(ctx, other, 2*time.Minute); err != nil {
+		t.Fatalf("expired lease takeover: %v", err)
+	}
+	if other.Generation <= firstGeneration {
+		t.Fatalf("generation did not advance: old=%d new=%d", firstGeneration, other.Generation)
+	}
+	if err := repo.Renew(ctx, "node-test", "owner-one", firstGeneration, time.Minute); !errors.Is(err, ErrInstanceLeaseLost) {
+		t.Fatalf("stale owner renew = %v, want ErrInstanceLeaseLost", err)
+	}
+	ok, err := repo.IsCurrent(ctx, "node-test", "owner-two", other.Generation)
+	if err != nil || !ok {
+		t.Fatalf("new owner current = %v, %v", ok, err)
+	}
 }

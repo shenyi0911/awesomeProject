@@ -10,12 +10,14 @@ import (
 	"net/http"
 	"time"
 
+	"algorithm-platform/internal/cluster"
 	"algorithm-platform/internal/domain/do/entity"
 	"algorithm-platform/internal/domain/errs"
 	"algorithm-platform/internal/domain/manifest"
 	"algorithm-platform/internal/domain/port"
 	"algorithm-platform/internal/domain/service"
 	platformmetrics "algorithm-platform/internal/metrics"
+	"algorithm-platform/internal/sessionlock"
 	"algorithm-platform/pkg/reqctx"
 )
 
@@ -29,25 +31,44 @@ type InvokeResult struct {
 // InvokeApp orchestrates algorithm invocation: release gate -> session resolution -> forwarding -> response decoration.
 type InvokeApp interface {
 	Invoke(ctx context.Context, code, method string, body []byte, sessionID string) (*InvokeResult, error)
+	// InvokeLocal executes on this process only; it is used exclusively by the authenticated internal receiver.
+	InvokeLocal(ctx context.Context, code, method string, body []byte, sessionID string) (*InvokeResult, error)
 	Metadata(ctx context.Context, code string) ([]byte, int, error)
 	Contract(ctx context.Context, code string) ([]manifest.MethodSpec, error)
 }
 
 type invokeApp struct {
-	rt       port.Runtime
-	algoSvc  service.AlgorithmService
-	sessSvc  service.SessionService
-	meta     *metaCache
-	metrics  *platformmetrics.Metrics
-	locks    *keyedMutex
-	lockWait time.Duration
+	rt              port.Runtime
+	algoSvc         service.AlgorithmService
+	sessSvc         service.SessionService
+	meta            *metaCache
+	metrics         *platformmetrics.Metrics
+	guard           port.SessionExecutionGuard
+	lockWait        time.Duration
+	localInstanceID string
+	directory       port.InstanceDirectory
+	forwarder       InvokeForwarder
+}
+
+type InvokeForwarder interface {
+	Invoke(context.Context, string, cluster.InvokeRequest) (*cluster.InvokeResponse, error)
 }
 
 // NewInvokeApp creates the invocation orchestration service. sessionLockWait bounds how long a
 // request waits for the same stateful session; <=0 falls back to 30s.
 func NewInvokeApp(rt port.Runtime, algoSvc service.AlgorithmService, sessSvc service.SessionService, metaCacheTTL, sessionLockWait time.Duration, m *platformmetrics.Metrics) *invokeApp {
+	return NewInvokeAppWithGuard(rt, algoSvc, sessSvc, metaCacheTTL, sessionLockWait, m, sessionlock.NewLocalGuard())
+}
+
+// NewInvokeAppWithGuard allows the session execution policy to be supplied independently
+// from invocation orchestration. The default deployment uses a process-local guard;
+// a distributed adapter must provide its own lease/fencing semantics.
+func NewInvokeAppWithGuard(rt port.Runtime, algoSvc service.AlgorithmService, sessSvc service.SessionService, metaCacheTTL, sessionLockWait time.Duration, m *platformmetrics.Metrics, guard port.SessionExecutionGuard) *invokeApp {
 	if sessionLockWait <= 0 {
 		sessionLockWait = 30 * time.Second
+	}
+	if guard == nil {
+		guard = sessionlock.NewLocalGuard()
 	}
 	return &invokeApp{
 		rt:       rt,
@@ -55,12 +76,27 @@ func NewInvokeApp(rt port.Runtime, algoSvc service.AlgorithmService, sessSvc ser
 		sessSvc:  sessSvc,
 		meta:     newMetaCache(metaCacheTTL),
 		metrics:  m,
-		locks:    newKeyedMutex(),
+		guard:    guard,
 		lockWait: sessionLockWait,
 	}
 }
 
+// ConfigureRouting enables owner-aware routing for existing stateful sessions. A nil forwarder
+// keeps single-instance behavior; remote sessions fail closed rather than executing locally.
+func (a *invokeApp) ConfigureRouting(localInstanceID string, directory port.InstanceDirectory, forwarder InvokeForwarder) {
+	a.localInstanceID, a.directory, a.forwarder = localInstanceID, directory, forwarder
+}
+
 func (a *invokeApp) Invoke(ctx context.Context, code, method string, body []byte, sessionID string) (*InvokeResult, error) {
+	return a.invoke(ctx, code, method, body, sessionID, true)
+}
+
+// InvokeLocal never forwards. It is the only execution path exposed to the signed internal endpoint.
+func (a *invokeApp) InvokeLocal(ctx context.Context, code, method string, body []byte, sessionID string) (*InvokeResult, error) {
+	return a.invoke(ctx, code, method, body, sessionID, false)
+}
+
+func (a *invokeApp) invoke(ctx context.Context, code, method string, body []byte, sessionID string, allowForward bool) (*InvokeResult, error) {
 	start := time.Now()
 	finalStatus := 0
 	var daprDuration time.Duration
@@ -72,7 +108,9 @@ func (a *invokeApp) Invoke(ctx context.Context, code, method string, body []byte
 			platform = total - daprDuration
 		}
 		a.observe(code, method, platformmetrics.PhasePlatform, platform)
-		a.metrics.IncInvoke(code, method, finalStatus)
+		if a.metrics != nil {
+			a.metrics.IncInvoke(code, method, finalStatus)
+		}
 	}()
 
 	gateStart := time.Now()
@@ -95,6 +133,39 @@ func (a *invokeApp) Invoke(ctx context.Context, code, method string, body []byte
 
 	var sess *entity.Session
 	if meta.stateful {
+		// A supplied session already has an authoritative owner. Inspect it without touching or
+		// renewing it, then route directly to that exact live generation before local Resolve.
+		if allowForward && sessionID != "" && a.directory != nil {
+			ownerStart := time.Now()
+			owner, inspectErr := a.sessSvc.InspectOwner(ctx, code, sessionID)
+			a.observe(code, method, platformmetrics.PhaseSession, time.Since(ownerStart))
+			if inspectErr != nil {
+				return nil, mapSessionError(inspectErr)
+			}
+			if owner == nil || owner.OwnerInstanceID == "" || owner.OwnerGeneration <= 0 {
+				return nil, errs.New(errs.KindUnavailable, "session owner metadata is incomplete")
+			}
+			if owner.OwnerInstanceID != a.localInstanceID {
+				if a.forwarder == nil {
+					return nil, errs.New(errs.KindUnavailable, "session owner is remote but internal forwarding is not configured")
+				}
+				active, lookupErr := a.directory.GetActive(ctx, owner.OwnerInstanceID, owner.OwnerGeneration)
+				if lookupErr != nil || active == nil || active.AdvertiseURL == "" {
+					return nil, errs.New(errs.KindUnavailable, "session owner instance is not currently routable")
+				}
+				forwardStart := time.Now()
+				remote, forwardErr := a.forwarder.Invoke(ctx, active.AdvertiseURL, cluster.InvokeRequest{Code: code, Method: method, SessionID: sessionID, Body: body})
+				a.observe(code, method, platformmetrics.PhaseForward, time.Since(forwardStart))
+				if forwardErr != nil {
+					return nil, errs.Wrap(errs.KindUnavailable, forwardErr, "forward invocation to session owner failed; execution outcome may be unknown")
+				}
+				if remote == nil || remote.SessionID != sessionID || remote.Status < 100 || remote.Status > 599 {
+					return nil, errs.New(errs.KindBadGateway, "session owner returned an invalid invocation response")
+				}
+				finalStatus = remote.Status
+				return &InvokeResult{Body: remote.Body, Status: remote.Status, SessionID: remote.SessionID}, nil
+			}
+		}
 		sessionStart := time.Now()
 		sess, _, err = a.sessSvc.Resolve(ctx, code, sessionID)
 		a.observe(code, method, platformmetrics.PhaseSession, time.Since(sessionStart))
@@ -107,7 +178,7 @@ func (a *invokeApp) Invoke(ctx context.Context, code, method string, body []byte
 	// that share a session can race. Serialize them: one session runs one call at a time.
 	if sess != nil {
 		lockCtx, cancelLock := context.WithTimeout(ctx, a.lockWait)
-		release, lerr := a.locks.acquire(lockCtx, sess.SessionID)
+		release, lerr := a.guard.Acquire(lockCtx, sess.SessionID)
 		cancelLock()
 		if lerr != nil {
 			if ctx.Err() != nil {
@@ -116,6 +187,9 @@ func (a *invokeApp) Invoke(ctx context.Context, code, method string, body []byte
 			return nil, errs.New(errs.KindTooMany, "session is busy processing another request; retry later")
 		}
 		defer release()
+		if err := a.sessSvc.CheckLease(ctx); err != nil {
+			return nil, mapSessionError(err)
+		}
 	}
 
 	hdr := http.Header{}
@@ -235,6 +309,12 @@ func mapSessionError(err error) error {
 		return errs.New(errs.KindUnauthorized, "sessionId does not match the algorithm code (a session can only be reused by the same algorithm)")
 	case errors.Is(err, entity.ErrInactive):
 		return errs.New(errs.KindUnauthorized, "session is closed")
+	case errors.Is(err, entity.ErrUnownedSession):
+		return errs.New(errs.KindUnauthorized, "session predates instance ownership; start a new session to obtain a new sessionId")
+	case errors.Is(err, entity.ErrInstanceLeaseLost):
+		return errs.New(errs.KindUnavailable, "platform instance lease is no longer current; this instance cannot execute stateful sessions")
+	case errors.Is(err, entity.ErrWrongOwner):
+		return errs.New(errs.KindUnavailable, "session belongs to another platform instance; route this request to its owner instance")
 	case errors.Is(err, entity.ErrTooMany):
 		return errs.New(errs.KindTooMany, "the algorithm reached its session limit; reuse an existing sessionId instead of creating a new one")
 	default:

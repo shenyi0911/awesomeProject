@@ -1,4 +1,4 @@
-package app
+package sessionlock
 
 import (
 	"context"
@@ -85,5 +85,42 @@ func TestKeyedMutex_CancelWhileWaitingReleasesEntry(t *testing.T) {
 	k.mu.Unlock()
 	if entries != 0 {
 		t.Errorf("keyed mutex left %d idle entries, want 0", entries)
+	}
+}
+
+func TestKeyedMutex_ReleaseIsIdempotent(t *testing.T) {
+	k := newKeyedMutex()
+	release, err := k.acquire(context.Background(), "same")
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	release()
+	release() // A duplicate cleanup path must not block or corrupt the entry count.
+
+	next, err := k.acquire(context.Background(), "same")
+	if err != nil {
+		t.Fatalf("acquire after duplicate release: %v", err)
+	}
+	next()
+}
+
+func TestKeyedMutex_CanceledContextDoesNotEnterFreeCriticalSection(t *testing.T) {
+	k := newKeyedMutex()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	release, err := k.acquire(ctx, "same")
+	if err == nil {
+		release()
+		t.Fatal("acquire with canceled context unexpectedly succeeded")
+	}
+	if release != nil {
+		t.Fatal("release must be nil when acquire fails")
+	}
+	k.mu.Lock()
+	entries := len(k.m)
+	k.mu.Unlock()
+	if entries != 0 {
+		t.Fatalf("mutex retained %d entries after canceled acquire, want 0", entries)
 	}
 }

@@ -86,13 +86,23 @@ func CORS(allowedOrigins []string) gin.HandlerFunc {
 
 // BodyLimit limits request body size by Content-Type: multipart uses uploadLimit, others use jsonLimit.
 func BodyLimit(jsonLimit, uploadLimit int64) gin.HandlerFunc {
+	return BodyLimitWithInternal(jsonLimit, uploadLimit, jsonLimit)
+}
+
+// BodyLimitWithInternal applies a separate limit to the signed node-to-node endpoint.
+// Its JSON []byte fields are base64 encoded, so the wire payload is larger than the
+// corresponding public algorithm request body.
+func BodyLimitWithInternal(jsonLimit, uploadLimit, internalLimit int64) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if c.Request.Body == nil || c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead {
 			c.Next()
 			return
 		}
 		limit := jsonLimit
-		if strings.HasPrefix(strings.ToLower(c.GetHeader("Content-Type")), "multipart/") {
+		if c.Request.URL.Path == "/internal/v1/invoke" {
+			// Never let a spoofed multipart Content-Type raise the internal transport cap.
+			limit = internalLimit
+		} else if strings.HasPrefix(strings.ToLower(c.GetHeader("Content-Type")), "multipart/") {
 			limit = uploadLimit
 		}
 		if limit > 0 {
@@ -107,7 +117,7 @@ func BodyLimit(jsonLimit, uploadLimit int64) gin.HandlerFunc {
 func BearerAuth(token, operator string) gin.HandlerFunc {
 	expected := []byte("Bearer " + token)
 	return func(c *gin.Context) {
-		if c.Request.Method == http.MethodOptions || c.Request.URL.Path == "/health" || c.Request.URL.Path == "/ready" || c.Request.URL.Path == "/metrics" {
+		if c.Request.Method == http.MethodOptions || c.Request.URL.Path == "/health" || c.Request.URL.Path == "/ready" || c.Request.URL.Path == "/metrics" || c.Request.URL.Path == "/internal/v1/invoke" {
 			c.Next()
 			return
 		}

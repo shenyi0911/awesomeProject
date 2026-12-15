@@ -87,3 +87,11 @@ sync:
   concurrency: 4                     # 文件下载并发数
   # 仅本地开发放开：中心版未配置 auth.token 时同步导出接口将无鉴权暴露，默认拒绝启动
   allowUnauthenticated: ${SYNC_ALLOW_UNAUTHENTICATED:-false}
+
+# Process registration and database-backed lease. Leave id empty to generate a unique ID.
+instance:
+  id: ""
+  # 启用 CLUSTER_HMAC_SECRET 时必填：其他节点可直连的根路径 URL，例如 http://10.0.0.11:8080；不能带路径前缀或负载均衡地址。
+  advertiseURL: ${INSTANCE_ADVERTISE_URL:-}
+  leaseTTL: 30s
+  heartbeatInterval: 10s

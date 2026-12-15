@@ -21,6 +21,7 @@ const (
 	PhaseMeta        = "meta"
 	PhaseSession     = "session"
 	PhaseDaprCall    = "dapr_call"
+	PhaseForward     = "forward"
 	PhaseAlgorithm   = "algorithm"
 	PhasePostprocess = "postprocess"
 	PhasePlatform    = "platform"

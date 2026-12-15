@@ -9,6 +9,7 @@ import (
 	"gorm.io/gorm/clause"
 
 	"algorithm-platform/internal/domain/do/entity"
+	"algorithm-platform/internal/domain/enum"
 	"algorithm-platform/internal/domain/port"
 	"algorithm-platform/internal/repository/dao"
 )
@@ -69,10 +70,32 @@ func (r *gormSessionRepo) Get(ctx context.Context, sessionID string) (*entity.Se
 	return m.ToEntity(), nil
 }
 
-// Touch refreshes the last-active and expiry times and increments the request count on reuse.
+// ValidateActive checks the persisted session state instead of trusting a previously loaded
+// entity. This matters when another API instance or the expiry collector changes the row.
+func (r *gormSessionRepo) ValidateActive(ctx context.Context, sessionID string, now time.Time) error {
+	var m dao.SessionModel
+	err := r.db.WithContext(ctx).Select("session_id", "status", "expires_at").
+		Where("session_id = ?", sessionID).First(&m).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return entity.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if m.Status != enum.StatusActive {
+		return entity.ErrInactive
+	}
+	if !m.ExpiresAt.After(now) {
+		return entity.ErrExpired
+	}
+	return nil
+}
+
+// Touch atomically renews only a session that is still active and unexpired. The predicates
+// prevent a stale Resolve read from reviving a session after closure or expiry.
 func (r *gormSessionRepo) Touch(ctx context.Context, sessionID string, now, expiresAt time.Time) error {
 	res := r.db.WithContext(ctx).Model(&dao.SessionModel{}).
-		Where("session_id = ?", sessionID).
+		Where("session_id = ? AND status = ? AND expires_at > ?", sessionID, enum.StatusActive, now).
 		Updates(map[string]any{
 			"last_active_at": now,
 			"expires_at":     expiresAt,
@@ -82,7 +105,7 @@ func (r *gormSessionRepo) Touch(ctx context.Context, sessionID string, now, expi
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
-		return entity.ErrNotFound
+		return r.ValidateActive(ctx, sessionID, now)
 	}
 	return nil
 }

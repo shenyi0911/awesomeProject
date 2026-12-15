@@ -47,6 +47,7 @@ type Config struct {
 	FileStorage FileStorageConfig `yaml:"fileStorage"`
 	Runtime     RuntimeConfig     `yaml:"runtime"`
 	Session     SessionConfig     `yaml:"session"`
+	Instance    InstanceConfig    `yaml:"instance"`
 	Auth        AuthConfig        `yaml:"auth"`
 	Deploy      DeployConfig      `yaml:"deploy"`
 	Sync        SyncConfig        `yaml:"sync"`
@@ -161,6 +162,14 @@ type SessionConfig struct {
 	TouchInterval Duration `yaml:"touchInterval"`
 	// LockWait bounds how long a request waits for the same stateful session before failing fast.
 	LockWait Duration `yaml:"lockWait"`
+}
+
+// InstanceConfig configures the database-backed lease for this platform process.
+type InstanceConfig struct {
+	ID                string   `yaml:"id"`
+	AdvertiseURL      string   `yaml:"advertiseURL"`
+	LeaseTTL          Duration `yaml:"leaseTTL"`
+	HeartbeatInterval Duration `yaml:"heartbeatInterval"`
 }
 
 // AuthConfig configures authentication; an empty token is rejected in release mode.
@@ -312,6 +321,13 @@ func (c *Config) applyDefaults() *Config {
 		c.Session.LockWait = Duration(30 * time.Second)
 	}
 
+	if c.Instance.LeaseTTL <= 0 {
+		c.Instance.LeaseTTL = Duration(30 * time.Second)
+	}
+	if c.Instance.HeartbeatInterval <= 0 {
+		c.Instance.HeartbeatInterval = Duration(10 * time.Second)
+	}
+
 	if c.Deploy.Mode == "" {
 		c.Deploy.Mode = "central"
 	}
@@ -342,6 +358,18 @@ func (c *Config) validate() error {
 	case "debug", "info", "warn", "error":
 	default:
 		return fmt.Errorf("invalid log level %q (want debug, info, warn or error)", c.Log.Level)
+	}
+	if c.Instance.HeartbeatInterval >= c.Instance.LeaseTTL {
+		return fmt.Errorf("instance.heartbeatInterval must be shorter than instance.leaseTTL")
+	}
+	if strings.TrimSpace(c.Instance.ID) != "" && len(strings.TrimSpace(c.Instance.ID)) > 128 {
+		return fmt.Errorf("instance.id must be at most 128 characters")
+	}
+	if raw := strings.TrimSpace(c.Instance.AdvertiseURL); raw != "" {
+		u, err := url.Parse(raw)
+		if err != nil || len(raw) > 512 || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+			return fmt.Errorf("instance.advertiseURL must be a root absolute http(s) URL without credentials, path, query or fragment")
+		}
 	}
 	if c.Repository.Type != "sql" {
 		return fmt.Errorf("repository.type must be 'sql', got %q", c.Repository.Type)

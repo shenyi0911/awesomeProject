@@ -3,6 +3,7 @@ package config_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -213,5 +214,70 @@ fileStorage:
 `
 	if _, err := config.Load(writeConfig(t, content)); err == nil {
 		t.Fatal("expected an error for an unknown configuration field")
+	}
+}
+
+func TestInstanceLeaseDefaultsAndValidation(t *testing.T) {
+	base := `
+repository:
+  sql:
+    dsn: "postgres://localhost/test"
+fileStorage:
+  s3:
+    accessKey: ak
+    secretKey: sk
+auth:
+  token: t
+`
+	cfg, err := config.Load(writeConfig(t, base))
+	if err != nil {
+		t.Fatalf("Load defaults: %v", err)
+	}
+	if cfg.Instance.LeaseTTL.D() != 30*time.Second || cfg.Instance.HeartbeatInterval.D() != 10*time.Second {
+		t.Fatalf("instance defaults = %s/%s", cfg.Instance.LeaseTTL.D(), cfg.Instance.HeartbeatInterval.D())
+	}
+	_, err = config.Load(writeConfig(t, base+`instance:
+  leaseTTL: 5s
+  heartbeatInterval: 5s
+`))
+	if err == nil || !strings.Contains(err.Error(), "heartbeatInterval") {
+		t.Fatalf("invalid lease timing error = %v", err)
+	}
+}
+
+func TestInstanceAdvertiseURLValidation(t *testing.T) {
+	base := `server:
+  mode: test
+  port: 8080
+log:
+  level: info
+repository:
+  type: sql
+  sql:
+    driver: postgres
+    dsn: host=localhost user=test dbname=test sslmode=disable
+fileStorage:
+  s3:
+    accessKey: ak
+    secretKey: sk
+auth:
+  token: t
+instance:
+  advertiseURL: http://node-a:8080
+`
+	cfg, err := config.Load(writeConfig(t, base))
+	if err != nil {
+		t.Fatalf("valid URL: %v", err)
+	}
+	if cfg.Instance.AdvertiseURL != "http://node-a:8080" {
+		t.Fatalf("advertise URL = %q", cfg.Instance.AdvertiseURL)
+	}
+	_, err = config.Load(writeConfig(t, strings.Replace(base, "http://node-a:8080", "localhost:8080", 1)))
+	if err == nil || !strings.Contains(err.Error(), "advertiseURL") {
+		t.Fatalf("invalid URL error = %v", err)
+	}
+	_, err = config.Load(writeConfig(t, strings.Replace(base, "http://node-a:8080", "http://node-a:8080/platform", 1)))
+	if err == nil || !strings.Contains(err.Error(), "advertiseURL") {
+		t.Fatalf("URL path prefix must be rejected, error = %v", err)
 	}
 }

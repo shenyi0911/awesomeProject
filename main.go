@@ -9,21 +9,25 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"algorithm-platform/internal/app"
+	"algorithm-platform/internal/cluster"
 	"algorithm-platform/internal/config"
 	"algorithm-platform/internal/domain/serviceimpl"
 	"algorithm-platform/internal/filestorage"
 	"algorithm-platform/internal/handler"
+	"algorithm-platform/internal/instancelease"
 	platformmetrics "algorithm-platform/internal/metrics"
 	"algorithm-platform/internal/repository/dao"
 	"algorithm-platform/internal/repository/gormrepo"
 	"algorithm-platform/internal/router"
 	"algorithm-platform/internal/runtime"
+	"algorithm-platform/internal/sessionlock"
 	"algorithm-platform/internal/syncsource"
 	"algorithm-platform/pkg/logger"
 )
@@ -36,6 +40,15 @@ func main() {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		logger.Error("load config failed", "error", err)
+		os.Exit(1)
+	}
+	clusterSecret := strings.TrimSpace(os.Getenv("CLUSTER_HMAC_SECRET"))
+	if clusterSecret != "" && len([]byte(clusterSecret)) < 32 {
+		logger.Error("CLUSTER_HMAC_SECRET must contain at least 32 bytes")
+		os.Exit(1)
+	}
+	if clusterSecret != "" && strings.TrimSpace(cfg.Instance.AdvertiseURL) == "" {
+		logger.Error("instance.advertiseURL is required when CLUSTER_HMAC_SECRET enables multi-instance forwarding")
 		os.Exit(1)
 	}
 
@@ -66,6 +79,7 @@ func main() {
 	verRepo := gormrepo.NewGORMVersionRepository(db)
 	infoRepo := gormrepo.NewInfoRepository(algoRepo, verRepo)
 	sessRepo := gormrepo.NewGORMSessionRepository(db)
+	instanceRepo := gormrepo.NewGORMInstanceLeaseRepository(db)
 	syncRepo := gormrepo.NewGORMSyncRepository(db)
 
 	fileStorage, err := filestorage.NewS3FileStorage(
@@ -82,11 +96,24 @@ func main() {
 
 	infoSvc := serviceimpl.NewInfoService(infoRepo)
 
-	// Session service: sessions are persisted in PostgreSQL and expired ones are purged periodically.
-	sessSvc := serviceimpl.NewSessionService(sessRepo, cfg.Session.TTL.D(), cfg.Session.MaxPerAlgorithm,
-		cfg.Session.TouchInterval.D())
-
 	lifeCtx, stopLife := context.WithCancel(context.Background())
+	instanceMgr, err := instancelease.NewWithAdvertiseURL(instanceRepo, cfg.Instance.ID, cfg.Instance.AdvertiseURL, cfg.Instance.LeaseTTL.D(), cfg.Instance.HeartbeatInterval.D())
+	if err != nil {
+		logger.Error("configure instance lease failed", "error", err)
+		os.Exit(1)
+	}
+	// The instance lease must live for the entire process lifetime. startupCtx is only
+	// bounded to dependency initialization; using it here would silently stop heartbeats
+	// after the startup timeout and make a healthy node lose its lease shortly afterward.
+	if err := instanceMgr.Start(lifeCtx); err != nil {
+		logger.Error("claim platform instance lease failed", "instance_id", instanceMgr.ID(), "error", err)
+		os.Exit(1)
+	}
+	logger.Info("platform instance registered", "instance_id", instanceMgr.ID(), "generation", instanceMgr.Generation())
+	// Stateful sessions are pinned to this process generation; requests reaching another
+	// instance are rejected rather than executed against a different in-memory Runtime.
+	sessSvc := serviceimpl.NewOwnedSessionService(sessRepo, cfg.Session.TTL.D(), cfg.Session.MaxPerAlgorithm,
+		cfg.Session.TouchInterval.D(), instanceMgr.ID(), instanceMgr.Generation(), instanceMgr)
 	sessSvc.StartGC(lifeCtx, cfg.Session.GCInterval.D())
 
 	// Runtime orchestrator: launches published algorithms on startup and starts/stops processes on publish/archive.
@@ -110,7 +137,21 @@ func main() {
 	rtMgr.Start(lifeCtx)
 
 	// Application layer: orchestration for invoke -> session -> forward.
-	invokeApp := app.NewInvokeApp(rtMgr, algoSvc, sessSvc, cfg.Session.StatefulCacheTTL.D(), cfg.Session.LockWait.D(), registry)
+	invokeApp := app.NewInvokeAppWithGuard(rtMgr, algoSvc, sessSvc, cfg.Session.StatefulCacheTTL.D(), cfg.Session.LockWait.D(), registry, sessionlock.NewLocalGuard())
+	var internalForwarder *cluster.Forwarder
+	if clusterSecret != "" {
+		// Bound a peer call close to the algorithm invocation timeout, with a small
+		// allowance for owner lookup and the internal HTTP envelope.
+		forwardTimeout := cfg.Runtime.InvokeTimeout.D() + 10*time.Second
+		internalForwarder, err = cluster.NewForwarder([]byte(clusterSecret), forwardTimeout)
+		if err != nil {
+			logger.Error("configure internal forwarder failed", "error", err)
+			os.Exit(1)
+		}
+		invokeApp.ConfigureRouting(instanceMgr.ID(), instanceRepo, internalForwarder)
+	} else {
+		invokeApp.ConfigureRouting(instanceMgr.ID(), instanceRepo, nil)
+	}
 	// Algorithm updates/deletes must drop cached invocation metadata immediately.
 	algoSvc.SetMetaInvalidator(invokeApp.InvalidateMeta)
 
@@ -146,7 +187,19 @@ func main() {
 		syncExportHandler = handler.NewSyncExportHandler(exportApp)
 	}
 
+	var internalVerifier *cluster.Verifier
+	if clusterSecret != "" {
+		internalVerifier, err = cluster.NewVerifier([]byte(clusterSecret), 30*time.Second)
+		if err != nil {
+			logger.Error("configure internal request verifier failed", "error", err)
+			os.Exit(1)
+		}
+	} else {
+		logger.Warn("cluster HMAC secret is empty; internal invoke endpoint is disabled")
+	}
+
 	deps := &router.Dependencies{
+		InternalVerifier:  internalVerifier,
 		AlgorithmHandler:  handler.NewAlgorithmHandler(algoSvc),
 		VersionHandler:    handler.NewVersionHandler(verSvc, cfg.Server.MaxFileBytes),
 		InfoHandler:       handler.NewInfoHandler(infoSvc),
@@ -155,6 +208,9 @@ func main() {
 		SyncPullHandler:   syncPullHandler,
 		DeployMode:        cfg.Deploy.Mode,
 		Readiness: func(ctx context.Context) error {
+			if !instanceMgr.Healthy(ctx) {
+				return fmt.Errorf("platform instance lease is not healthy")
+			}
 			if err := sqlDB.PingContext(ctx); err != nil {
 				return fmt.Errorf("database ping failed: %w", err)
 			}
@@ -202,7 +258,7 @@ func main() {
 	serverErr := make(chan error, 1)
 	go func() {
 		logger.Info("server starting", "addr", cfg.Addr(), "mode", cfg.Server.Mode,
-			"deploy", cfg.Deploy.Mode, "repository", cfg.Repository.Type, "auth", cfg.Auth.Token != "")
+			"deploy", cfg.Deploy.Mode, "instance_id", instanceMgr.ID(), "repository", cfg.Repository.Type, "auth", cfg.Auth.Token != "")
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErr <- err
 		}
@@ -225,9 +281,15 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		logger.Warn("http shutdown failed", "error", err)
 	}
+	if internalForwarder != nil {
+		internalForwarder.CloseIdleConnections()
+	}
 	// Stop background tasks and algorithm processes before closing the database.
 	stopLife()
 	rtMgr.Stop()
+	if err := instanceMgr.Stop(shutdownCtx); err != nil {
+		logger.Warn("release platform instance lease failed", "instance_id", instanceMgr.ID(), "error", err)
+	}
 	if err := sqlDB.Close(); err != nil {
 		logger.Warn("close db failed", "error", err)
 	}

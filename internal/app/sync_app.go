@@ -86,25 +86,36 @@ func NewSyncApp(opts SyncOptions) *syncApp {
 }
 
 // Snapshot builds the central-authoritative export. It reads every algorithm with all versions
-// and file references; sessions and change logs stay local and are not exported.
-// TODO(scale): the snapshot is built fully in memory with one extra query per algorithm and
-// serialized as a single JSON body; paginate or stream once the corpus grows large.
+// and file references; sessions and change logs stay local and are not exported. Versions and
+// their file metadata are fetched in one batch rather than issuing a query pair per algorithm.
+// The snapshot is still assembled in memory and serialized as one JSON body; streaming or
+// pagination can be introduced independently if the corpus outgrows this model.
 func (a *syncApp) Snapshot(ctx context.Context) (*entity.SyncSnapshot, error) {
 	algos, err := a.algoRepo.ListAll(ctx)
 	if err != nil {
 		return nil, err
 	}
+	algorithmIDs := make([]string, 0, len(algos))
+	for i := range algos {
+		algorithmIDs = append(algorithmIDs, algos[i].ID)
+	}
+	versions, err := a.verRepo.ListAllByAlgorithms(ctx, algorithmIDs)
+	if err != nil {
+		return nil, err
+	}
+	versionsByAlgorithm := make(map[string][]entity.AlgorithmVersion, len(algos))
+	for i := range versions {
+		versionsByAlgorithm[versions[i].AlgorithmID] = append(versionsByAlgorithm[versions[i].AlgorithmID], versions[i])
+	}
+
 	out := make([]entity.SyncAlgorithm, 0, len(algos))
 	for i := range algos {
-		versions, verr := a.verRepo.ListAllByAlgorithm(ctx, algos[i].ID)
-		if verr != nil {
-			return nil, verr
-		}
-		svs := make([]entity.SyncVersion, 0, len(versions))
-		for j := range versions {
+		algorithmVersions := versionsByAlgorithm[algos[i].ID]
+		svs := make([]entity.SyncVersion, 0, len(algorithmVersions))
+		for j := range algorithmVersions {
 			svs = append(svs, entity.SyncVersion{
-				AlgorithmVersion: versions[j],
-				Revision:         versions[j].Revision,
+				AlgorithmVersion: algorithmVersions[j],
+				Revision:         algorithmVersions[j].Revision,
 			})
 		}
 		out = append(out, entity.SyncAlgorithm{Algorithm: algos[i], Versions: svs})
@@ -232,7 +243,9 @@ func (a *syncApp) pullOne(ctx context.Context, sa *entity.SyncAlgorithm, res *en
 	}
 	// The version set changed, so locally cached sessions may point at stale in-process state.
 	if a.sessions != nil {
-		_ = a.sessions.DeleteByCode(ctx, sa.Code)
+		if err := a.sessions.DeleteByCode(ctx, sa.Code); err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("clear sessions for %s failed: %v", sa.Code, err))
+		}
 	}
 	res.AlgorithmsUpdated++
 	res.VersionsUpdated += len(sa.Versions)

@@ -44,6 +44,7 @@ func (f *fakeAlgoRepo) SetPort(context.Context, string, int) error       { retur
 type fakeVerRepo struct {
 	versions          map[string]*entity.AlgorithmVersion
 	rollbackRestoreID string
+	rollbackCtxErr    error
 }
 
 func (f *fakeVerRepo) Create(context.Context, *entity.AlgorithmVersion) error { return nil }
@@ -76,13 +77,32 @@ func (f *fakeVerRepo) ListAllByAlgorithm(_ context.Context, algorithmID string) 
 	}
 	return out, nil
 }
+func (f *fakeVerRepo) ListAllByAlgorithms(_ context.Context, algorithmIDs []string) ([]entity.AlgorithmVersion, error) {
+	wanted := make(map[string]struct{}, len(algorithmIDs))
+	for _, id := range algorithmIDs {
+		wanted[id] = struct{}{}
+	}
+	var out []entity.AlgorithmVersion
+	for _, v := range f.versions {
+		if _, ok := wanted[v.AlgorithmID]; ok {
+			out = append(out, *v)
+		}
+	}
+	return out, nil
+}
 func (f *fakeVerRepo) GetFile(context.Context, string, string) (*entity.AlgorithmFile, error) {
 	return nil, errsNotFound()
 }
 func (f *fakeVerRepo) GetActiveByAlgorithm(context.Context, string) (*entity.AlgorithmVersion, error) {
 	return nil, errsNotFound()
 }
-func (f *fakeVerRepo) ActivateVersion(_ context.Context, _, versionID, _ string) error {
+func (f *fakeVerRepo) ActivateVersion(_ context.Context, _, versionID, _ string, _ int64) (string, error) {
+	previousActiveID := ""
+	for _, v := range f.versions {
+		if v.ID != versionID && v.IsActive {
+			previousActiveID = v.ID
+		}
+	}
 	for _, v := range f.versions {
 		if v.ID == versionID {
 			v.Status = enum.VersionStatusReleased
@@ -94,10 +114,11 @@ func (f *fakeVerRepo) ActivateVersion(_ context.Context, _, versionID, _ string)
 			v.IsActive = false
 		}
 	}
-	return nil
+	return previousActiveID, nil
 }
-func (f *fakeVerRepo) RollbackPublish(_ context.Context, _, draftVersionID, restoreVersionID string) error {
+func (f *fakeVerRepo) RollbackPublish(ctx context.Context, _, draftVersionID, restoreVersionID string) error {
 	f.rollbackRestoreID = restoreVersionID
+	f.rollbackCtxErr = ctx.Err()
 	if v, ok := f.versions[draftVersionID]; ok {
 		v.Status = enum.VersionStatusDraft
 		v.IsActive = false
@@ -229,6 +250,9 @@ func TestPublishRollbackRelaunchesRestoredVersion(t *testing.T) {
 	}
 	if vr.rollbackRestoreID != "ver-1" {
 		t.Fatalf("rollbackRestoreID = %q, want ver-1", vr.rollbackRestoreID)
+	}
+	if vr.rollbackCtxErr != nil {
+		t.Fatalf("rollback context error = %v, want a live recovery context", vr.rollbackCtxErr)
 	}
 	if vr.versions["ver-1"].Status != enum.VersionStatusReleased || !vr.versions["ver-1"].IsActive {
 		t.Fatal("previous version must be restored to released+active")

@@ -91,13 +91,15 @@ func (ChangeLogModel) TableName() string { return "version_change_logs" }
 
 // SessionModel maps the algorithm_sessions table.
 type SessionModel struct {
-	SessionID     string    `gorm:"column:session_id;size:64;primaryKey"`
-	AlgorithmCode string    `gorm:"column:algorithm_code;size:64;not null;index:idx_sessions_code;index:idx_sessions_active,priority:1"`
-	Status        string    `gorm:"column:status;size:32;not null;default:active;index:idx_sessions_active,priority:2"`
-	RequestCount  int       `gorm:"column:request_count;type:int;not null;default:0"`
-	CreatedAt     time.Time `gorm:"column:created_at;not null"`
-	ExpiresAt     time.Time `gorm:"column:expires_at;not null;index:idx_sessions_expires;index:idx_sessions_active,priority:3"`
-	LastActiveAt  time.Time `gorm:"column:last_active_at;not null"`
+	SessionID       string    `gorm:"column:session_id;size:64;primaryKey"`
+	AlgorithmCode   string    `gorm:"column:algorithm_code;size:64;not null;index:idx_sessions_code;index:idx_sessions_active,priority:1"`
+	Status          string    `gorm:"column:status;size:32;not null;default:active;index:idx_sessions_active,priority:2"`
+	RequestCount    int       `gorm:"column:request_count;type:int;not null;default:0"`
+	CreatedAt       time.Time `gorm:"column:created_at;not null"`
+	ExpiresAt       time.Time `gorm:"column:expires_at;not null;index:idx_sessions_expires;index:idx_sessions_active,priority:3"`
+	LastActiveAt    time.Time `gorm:"column:last_active_at;not null"`
+	OwnerInstanceID string    `gorm:"column:owner_instance_id;size:128;not null;default:''"`
+	OwnerGeneration int64     `gorm:"column:owner_generation;not null;default:0"`
 }
 
 func (SessionModel) TableName() string { return "algorithm_sessions" }
@@ -244,25 +246,29 @@ func (m ChangeLogModel) ToEntity() *entity.VersionChangeLog {
 // NewSessionModel converts a session into its persisted form.
 func NewSessionModel(s *entity.Session) SessionModel {
 	return SessionModel{
-		SessionID:     s.SessionID,
-		AlgorithmCode: s.AlgorithmCode,
-		Status:        s.Status,
-		RequestCount:  s.RequestCount,
-		CreatedAt:     s.CreatedAt,
-		ExpiresAt:     s.ExpiresAt,
-		LastActiveAt:  s.LastActiveAt,
+		SessionID:       s.SessionID,
+		AlgorithmCode:   s.AlgorithmCode,
+		Status:          s.Status,
+		RequestCount:    s.RequestCount,
+		CreatedAt:       s.CreatedAt,
+		ExpiresAt:       s.ExpiresAt,
+		LastActiveAt:    s.LastActiveAt,
+		OwnerInstanceID: s.OwnerInstanceID,
+		OwnerGeneration: s.OwnerGeneration,
 	}
 }
 
 // ToEntity converts a stored session row into the domain entity.
 func (m SessionModel) ToEntity() *entity.Session {
 	return &entity.Session{
-		SessionID:     m.SessionID,
-		AlgorithmCode: m.AlgorithmCode,
-		Status:        m.Status,
-		RequestCount:  m.RequestCount,
-		CreatedAt:     m.CreatedAt,
-		ExpiresAt:     m.ExpiresAt,
-		LastActiveAt:  m.LastActiveAt,
+		SessionID:       m.SessionID,
+		AlgorithmCode:   m.AlgorithmCode,
+		Status:          m.Status,
+		RequestCount:    m.RequestCount,
+		CreatedAt:       m.CreatedAt,
+		ExpiresAt:       m.ExpiresAt,
+		LastActiveAt:    m.LastActiveAt,
+		OwnerInstanceID: m.OwnerInstanceID,
+		OwnerGeneration: m.OwnerGeneration,
 	}
 }

@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -76,6 +77,17 @@ func (m *Manager) launch(ctx context.Context, inst *AlgoInstance) error {
 		m.killProcess(inst)
 		return fmt.Errorf("algorithm %s health check timed out or the process exited early (check entry, port and process logs)", inst.Code)
 	}
+	// The release may have changed after the pre-start check but before the process
+	// became ready. Re-check after health succeeds so an archive/publish racing with
+	// process creation cannot leave an obsolete version running.
+	if err := m.verifyReleaseUnchanged(ctx, inst); err != nil {
+		m.killProcess(inst)
+		return err
+	}
+	if !markHealthyIfRunning(inst) {
+		m.killProcess(inst)
+		return fmt.Errorf("algorithm %s exited or was reclaimed before becoming ready", inst.Code)
+	}
 	inst.mu.Lock()
 	inst.restarts = 0
 	ver := inst.version
@@ -146,19 +158,15 @@ func (m *Manager) Launch(ctx context.Context, code string) error {
 		logger.Info("released version changed; reclaiming stale process before relaunch", "code", code)
 		m.kill(inst)
 	}
-	// Wait up to launchInProgressWait for a launch that may already be in progress.
-	deadline := time.Now().Add(launchInProgressWait)
-	for inst.launching.Load() {
-		if time.Now().After(deadline) {
+	acquired, err := acquireLaunch(ctx, inst, launchInProgressWait)
+	if err != nil {
+		if errors.Is(err, errLaunchWaitTimeout) {
 			return fmt.Errorf("launch of algorithm %s timed out (another launch is still in progress)", code)
 		}
-		time.Sleep(launchInProgressPoll)
+		return fmt.Errorf("launch of algorithm %s canceled while waiting: %w", code, err)
 	}
-	if inst.healthy.Load() {
-		return nil
-	}
-	if !inst.launching.CompareAndSwap(false, true) {
-		return m.Launch(ctx, code)
+	if !acquired {
+		return nil // A concurrent launch completed successfully.
 	}
 	defer inst.launching.Store(false)
 	return m.launch(ctx, inst)
@@ -450,6 +458,19 @@ func (m *Manager) scheduleRestart(inst *AlgoInstance) {
 	}()
 }
 
+// markHealthyIfRunning publishes readiness only while the process is still the
+// instance's current process. The mutex serializes this transition with watchProcess
+// and kill, preventing a late health check from resurrecting an exited/reclaimed instance.
+func markHealthyIfRunning(inst *AlgoInstance) bool {
+	inst.mu.Lock()
+	defer inst.mu.Unlock()
+	if inst.cmd == nil || inst.stopping {
+		return false
+	}
+	inst.healthy.Store(true)
+	return true
+}
+
 // waitHealthy blocks until the algorithm becomes healthy for up to healthCheckTimeout, returning false
 // early if the process exits or ctx is canceled.
 func (m *Manager) waitHealthy(ctx context.Context, inst *AlgoInstance, exitCh <-chan struct{}) bool {
@@ -476,7 +497,6 @@ func (m *Manager) waitHealthy(ctx context.Context, inst *AlgoInstance, exitCh <-
 		}
 		cancel()
 		if healthy {
-			inst.healthy.Store(true)
 			return true
 		}
 		select {
@@ -486,6 +506,41 @@ func (m *Manager) waitHealthy(ctx context.Context, inst *AlgoInstance, exitCh <-
 			return false
 		case <-deadline:
 			return false
+		case <-ticker.C:
+		}
+	}
+}
+
+var errLaunchWaitTimeout = errors.New("timed out waiting for concurrent launch")
+
+// acquireLaunch waits for the current launch to finish, or atomically claims the launch slot.
+// It returns acquired=false when another launch has already made the instance healthy.
+func acquireLaunch(ctx context.Context, inst *AlgoInstance, timeout time.Duration) (bool, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	ticker := time.NewTicker(launchInProgressPoll)
+	defer ticker.Stop()
+	for {
+		if err := waitCtx.Err(); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+				return false, errLaunchWaitTimeout
+			}
+			return false, err
+		}
+		if inst.healthy.Load() {
+			return false, nil
+		}
+		if inst.launching.CompareAndSwap(false, true) {
+			// A concurrent launch can publish healthy and release its slot between the
+			// healthy check above and this CAS. Recheck after claiming to avoid a duplicate.
+			if inst.healthy.Load() {
+				inst.launching.Store(false)
+				return false, nil
+			}
+			return true, nil
+		}
+		select {
+		case <-waitCtx.Done():
 		case <-ticker.C:
 		}
 	}

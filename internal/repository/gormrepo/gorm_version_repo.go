@@ -10,6 +10,7 @@ import (
 
 	"algorithm-platform/internal/domain/do/entity"
 	"algorithm-platform/internal/domain/do/request"
+	"algorithm-platform/internal/domain/enum"
 	"algorithm-platform/internal/domain/errs"
 	"algorithm-platform/internal/domain/port"
 	"algorithm-platform/internal/idgen"
@@ -48,7 +49,37 @@ func saveFilesTx(tx *gorm.DB, versionID, algorithmID string, files []entity.Algo
 }
 
 func (r *gormVersionRepo) Create(ctx context.Context, v *entity.AlgorithmVersion) error {
+	if v.IsActive && v.Status != enum.VersionStatusReleased {
+		return errs.New(errs.KindConflict, "only a released version can be active")
+	}
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Serialize lifecycle decisions per algorithm. The partial unique indexes on
+		// PostgreSQL are a second line of defense; this lock also protects MySQL.
+		if err := lockAlgorithm(tx, v.AlgorithmID); err != nil {
+			return err
+		}
+		if v.Status == enum.VersionStatusDraft {
+			var count int64
+			if err := tx.Model(&dao.VersionModel{}).
+				Where("algorithm_id = ? AND status = ?", v.AlgorithmID, string(enum.VersionStatusDraft)).
+				Count(&count).Error; err != nil {
+				return err
+			}
+			if count > 0 {
+				return errs.New(errs.KindConflict, "an algorithm can have only one draft version")
+			}
+		}
+		if v.IsActive {
+			var count int64
+			if err := tx.Model(&dao.VersionModel{}).
+				Where("algorithm_id = ? AND is_active = ?", v.AlgorithmID, true).
+				Count(&count).Error; err != nil {
+				return err
+			}
+			if count > 0 {
+				return errs.New(errs.KindConflict, "an algorithm can have only one active version")
+			}
+		}
 		m := dao.NewVersionModel(v)
 		if err := tx.Omit(clause.Associations).Create(&m).Error; err != nil {
 			return err
@@ -269,6 +300,58 @@ func (r *gormVersionRepo) ListAllByAlgorithm(ctx context.Context, algorithmID st
 	return result, nil
 }
 
+// ListAllByAlgorithms loads all versions for the supplied algorithms and batch-loads
+// their file metadata with a single additional query. The result is ordered by
+// algorithm ID, then newest version first.
+func (r *gormVersionRepo) ListAllByAlgorithms(ctx context.Context, algorithmIDs []string) ([]entity.AlgorithmVersion, error) {
+	if len(algorithmIDs) == 0 {
+		return []entity.AlgorithmVersion{}, nil
+	}
+
+	// Remove empty and duplicate IDs to keep the query bounded and deterministic.
+	ids := make([]string, 0, len(algorithmIDs))
+	seen := make(map[string]struct{}, len(algorithmIDs))
+	for _, id := range algorithmIDs {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return []entity.AlgorithmVersion{}, nil
+	}
+
+	var models []dao.VersionModel
+	if err := r.db.WithContext(ctx).
+		Where("algorithm_id IN ?", ids).
+		Order("algorithm_id ASC, created_at DESC, id DESC").
+		Find(&models).Error; err != nil {
+		return nil, err
+	}
+
+	versionIDs := make([]string, 0, len(models))
+	result := make([]entity.AlgorithmVersion, 0, len(models))
+	for i := range models {
+		result = append(result, *models[i].ToEntity())
+		versionIDs = append(versionIDs, models[i].ID)
+	}
+	files, err := r.loadFilesBatch(ctx, versionIDs)
+	if err != nil {
+		return nil, err
+	}
+	for i := range result {
+		result[i].Files = files[result[i].ID]
+		if result[i].Files == nil {
+			result[i].Files = []entity.AlgorithmFile{}
+		}
+	}
+	return result, nil
+}
+
 // GetFile returns one version file by its version and relative name.
 func (r *gormVersionRepo) GetFile(ctx context.Context, versionID, name string) (*entity.AlgorithmFile, error) {
 	var m dao.VersionFileModel
@@ -315,18 +398,29 @@ func lockAlgorithm(tx *gorm.DB, algorithmID string) error {
 	return err
 }
 
-// ActivateVersion archives the algorithm's other versions and marks the target released and active.
-// Revision is deliberately left untouched: it tracks only the file-set version (bumped by
-// SaveFiles), so a pure status transition does not force offline syncs to re-download unchanged
-// files. The sync comparator detects the status change independently.
-func (r *gormVersionRepo) ActivateVersion(ctx context.Context, algorithmID, versionID, parameterSpec string) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+// ActivateVersion captures the previous active version and atomically publishes the target.
+// The expected revision binds the transition to the exact file set validated by the service.
+// Revision is deliberately left untouched: it tracks only file-set changes, not status changes.
+func (r *gormVersionRepo) ActivateVersion(ctx context.Context, algorithmID, versionID, parameterSpec string, expectedRevision int64) (string, error) {
+	var previousActiveID string
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := lockAlgorithm(tx, algorithmID); err != nil {
 			return err
 		}
+		// Read the fallback version while holding the same lock as the state transition.
+		// This avoids restoring a version that was archived before this publish actually won.
+		var active dao.VersionModel
+		err := tx.Select("id").Where("algorithm_id = ? AND is_active = ?", algorithmID, true).First(&active).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if err == nil && active.ID != versionID {
+			previousActiveID = active.ID
+		}
+
 		now := time.Now()
 		if err := tx.Model(&dao.VersionModel{}).
-			Where("algorithm_id = ? AND id <> ? AND status <> ?", algorithmID, versionID, "archived").
+			Where("algorithm_id = ? AND id <> ? AND status <> ?", algorithmID, versionID, string(enum.VersionStatusArchived)).
 			Updates(map[string]any{
 				"status":     "archived",
 				"is_active":  false,
@@ -335,7 +429,7 @@ func (r *gormVersionRepo) ActivateVersion(ctx context.Context, algorithmID, vers
 			return err
 		}
 		res := tx.Model(&dao.VersionModel{}).
-			Where("id = ? AND algorithm_id = ?", versionID, algorithmID).
+			Where("id = ? AND algorithm_id = ? AND status = ? AND revision = ?", versionID, algorithmID, string(enum.VersionStatusDraft), expectedRevision).
 			Updates(map[string]any{
 				"status":         "released",
 				"is_active":      true,
@@ -346,10 +440,21 @@ func (r *gormVersionRepo) ActivateVersion(ctx context.Context, algorithmID, vers
 			return res.Error
 		}
 		if res.RowsAffected == 0 {
-			return errs.NotFoundf("version not belong to algorithm: %s", versionID)
+			var count int64
+			if err := tx.Model(&dao.VersionModel{}).Where("id = ? AND algorithm_id = ?", versionID, algorithmID).Count(&count).Error; err != nil {
+				return err
+			}
+			if count == 0 {
+				return errs.NotFoundf("version not belong to algorithm: %s", versionID)
+			}
+			return errs.New(errs.KindConflict, "version changed or is no longer a draft; reload and retry publishing")
 		}
 		return nil
 	})
+	if err != nil {
+		return "", err
+	}
+	return previousActiveID, nil
 }
 
 // RollbackPublish reverts draftVersionID to draft and optionally restores restoreVersionID.
@@ -361,45 +466,68 @@ func (r *gormVersionRepo) RollbackPublish(ctx context.Context, algorithmID, draf
 			return err
 		}
 		now := time.Now()
-		if err := tx.Model(&dao.VersionModel{}).
-			Where("id = ?", draftVersionID).
+		res := tx.Model(&dao.VersionModel{}).
+			Where("id = ? AND algorithm_id = ? AND status = ?", draftVersionID, algorithmID, string(enum.VersionStatusReleased)).
 			Updates(map[string]any{
 				"status":     "draft",
 				"is_active":  false,
 				"updated_at": now,
-			}).Error; err != nil {
-			return err
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return errs.New(errs.KindConflict, "only a released version can be rolled back")
 		}
 		if restoreVersionID == "" {
 			return nil
 		}
-		return tx.Model(&dao.VersionModel{}).
-			Where("id = ?", restoreVersionID).
+		res = tx.Model(&dao.VersionModel{}).
+			Where("id = ? AND algorithm_id = ? AND status = ?", restoreVersionID, algorithmID, string(enum.VersionStatusArchived)).
 			Updates(map[string]any{
 				"status":     "released",
 				"is_active":  true,
 				"updated_at": now,
-			}).Error
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return errs.New(errs.KindConflict, "previous version is no longer restorable")
+		}
+		return nil
 	})
 }
 
 // ArchiveVersion marks a version as archived and clears its active flag. Revision is untouched:
 // archiving does not change the file set, so offline syncs must not re-download its files.
 func (r *gormVersionRepo) ArchiveVersion(ctx context.Context, versionID string) error {
-	res := r.db.WithContext(ctx).Model(&dao.VersionModel{}).
-		Where("id = ?", versionID).
-		Updates(map[string]any{
-			"status":     "archived",
-			"is_active":  false,
-			"updated_at": time.Now(),
-		})
-	if res.Error != nil {
-		return res.Error
-	}
-	if res.RowsAffected == 0 {
-		return errs.NotFoundf("version not found: %s", versionID)
-	}
-	return nil
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var version dao.VersionModel
+		if err := tx.Select("id", "algorithm_id").Where("id = ?", versionID).First(&version).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errs.NotFoundf("version not found: %s", versionID)
+			}
+			return err
+		}
+		if err := lockAlgorithm(tx, version.AlgorithmID); err != nil {
+			return err
+		}
+		res := tx.Model(&dao.VersionModel{}).
+			Where("id = ? AND algorithm_id = ? AND status <> ?", versionID, version.AlgorithmID, string(enum.VersionStatusArchived)).
+			Updates(map[string]any{
+				"status":     "archived",
+				"is_active":  false,
+				"updated_at": time.Now(),
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return errs.New(errs.KindConflict, "version is already archived")
+		}
+		return nil
+	})
 }
 
 func (r *gormVersionRepo) CountStatusByAlgorithm(ctx context.Context, algorithmID string) (map[string]int, error) {

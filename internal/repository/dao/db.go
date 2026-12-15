@@ -73,6 +73,7 @@ func migrateSchema(ctx context.Context, db *gorm.DB) error {
 		&VersionFileModel{},
 		&ChangeLogModel{},
 		&SessionModel{},
+		&PlatformInstanceModel{},
 	); err != nil {
 		return err
 	}

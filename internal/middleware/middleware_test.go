@@ -137,3 +137,39 @@ func TestBodyLimit(t *testing.T) {
 		t.Fatalf("status = %d, want 413", w.Code)
 	}
 }
+
+func TestBodyLimitUsesSeparateInternalTransportLimit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(middleware.BodyLimitWithInternal(4, 100, 8))
+	r.POST("/internal/v1/invoke", func(c *gin.Context) {
+		if _, err := io.ReadAll(c.Request.Body); err != nil {
+			c.String(http.StatusRequestEntityTooLarge, "too large")
+			return
+		}
+		c.String(http.StatusOK, "ok")
+	})
+	r.POST("/api", func(c *gin.Context) {
+		if _, err := io.ReadAll(c.Request.Body); err != nil {
+			c.String(http.StatusRequestEntityTooLarge, "too large")
+			return
+		}
+		c.String(http.StatusOK, "ok")
+	})
+
+	internalReq := httptest.NewRequest(http.MethodPost, "/internal/v1/invoke", strings.NewReader("123456"))
+	internalReq.Header.Set("Content-Type", "application/json")
+	internalRes := httptest.NewRecorder()
+	r.ServeHTTP(internalRes, internalReq)
+	if internalRes.Code != http.StatusOK {
+		t.Fatalf("internal status = %d, want 200", internalRes.Code)
+	}
+
+	publicReq := httptest.NewRequest(http.MethodPost, "/api", strings.NewReader("123456"))
+	publicReq.Header.Set("Content-Type", "application/json")
+	publicRes := httptest.NewRecorder()
+	r.ServeHTTP(publicRes, publicReq)
+	if publicRes.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("public status = %d, want 413", publicRes.Code)
+	}
+}

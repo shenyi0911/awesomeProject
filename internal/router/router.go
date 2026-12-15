@@ -6,6 +6,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"algorithm-platform/internal/cluster"
 	"algorithm-platform/internal/handler"
 	"algorithm-platform/internal/metrics"
 	"algorithm-platform/internal/middleware"
@@ -43,6 +44,7 @@ type Dependencies struct {
 	RateLimitPerSecond float64
 	RateLimitBurst     int
 	Metrics            *metrics.Metrics
+	InternalVerifier   *cluster.Verifier
 }
 
 // New creates and configures the Gin engine.
@@ -60,7 +62,7 @@ func New(deps *Dependencies) *gin.Engine {
 	engine.Use(middleware.AccessLog())
 	engine.Use(middleware.Metrics(deps.Metrics))
 	engine.Use(middleware.CORS(deps.CORSAllowOrigins))
-	engine.Use(middleware.BodyLimit(deps.MaxJSONBody, deps.MaxUploadBody))
+	engine.Use(middleware.BodyLimitWithInternal(deps.MaxJSONBody, deps.MaxUploadBody, cluster.DefaultMaxBody))
 	engine.Use(middleware.RateLimit(deps.RateLimitPerSecond, deps.RateLimitBurst))
 	if deps.AuthToken != "" {
 		engine.Use(middleware.BearerAuth(deps.AuthToken, deps.AuthOperator))
@@ -88,6 +90,11 @@ func New(deps *Dependencies) *gin.Engine {
 		}
 		response.Success(c, gin.H{"status": "ready"})
 	})
+
+	// Internal invoke is isolated from the public API and is enabled only when a verifier is configured.
+	if deps.CalculateHandler != nil && deps.InternalVerifier != nil {
+		engine.POST(cluster.InternalInvokePath, cluster.RequireInternal(), deps.InternalVerifier.Middleware(), deps.CalculateHandler.InternalInvoke)
+	}
 
 	api := engine.Group("/api/v1")
 	registerRoutes(api, deps)
