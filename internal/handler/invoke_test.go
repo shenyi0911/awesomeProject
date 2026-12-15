@@ -12,7 +12,7 @@ import (
 
 func TestInvokeGenericRejectsInvalidMethod(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	h := handler.NewCalculateHandler(nil)
+	h := handler.NewExecutionHandler(nil)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/demo/x", nil)

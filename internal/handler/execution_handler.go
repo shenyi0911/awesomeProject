@@ -24,20 +24,20 @@ func validInvokeName(v string) bool {
 	return invokeNamePattern.MatchString(v) && !strings.Contains(v, "..")
 }
 
-// CalculateHandler exposes the algorithm execution layer over HTTP.
+// ExecutionHandler exposes the algorithm execution layer over HTTP.
 // Routes: POST /{code}/{method}, GET /{code}/metadata, GET /{code}/contract.
 // Session handling, release gating, forwarding and response decoration are orchestrated by app.InvokeApp.
-type CalculateHandler struct {
+type ExecutionHandler struct {
 	inv app.InvokeApp
 }
 
-// NewCalculateHandler creates the execution-layer handler.
-func NewCalculateHandler(inv app.InvokeApp) *CalculateHandler {
-	return &CalculateHandler{inv: inv}
+// NewExecutionHandler creates the execution-layer handler.
+func NewExecutionHandler(inv app.InvokeApp) *ExecutionHandler {
+	return &ExecutionHandler{inv: inv}
 }
 
 // InvokeGeneric forwards /api/v1/{code}/{method} to Dapr invoke {code}/method/{method}.
-func (h *CalculateHandler) InvokeGeneric(c *gin.Context) {
+func (h *ExecutionHandler) InvokeGeneric(c *gin.Context) {
 	code := c.Param("code")
 	method := c.Param("method")
 	if code == "" {
@@ -75,7 +75,7 @@ func (h *CalculateHandler) InvokeGeneric(c *gin.Context) {
 }
 
 // Metadata proxies the algorithm's self-description endpoint.
-func (h *CalculateHandler) Metadata(c *gin.Context) {
+func (h *ExecutionHandler) Metadata(c *gin.Context) {
 	code := c.Param("code")
 	if !validInvokeName(code) {
 		response.Error(c, response.CodeBadRequest, "invalid algorithm code")
@@ -90,7 +90,7 @@ func (h *CalculateHandler) Metadata(c *gin.Context) {
 }
 
 // Contract returns the platform-side structured method contract (algorithm-agnostic, no process needed).
-func (h *CalculateHandler) Contract(c *gin.Context) {
+func (h *ExecutionHandler) Contract(c *gin.Context) {
 	code := c.Param("code")
 	if !validInvokeName(code) {
 		response.Error(c, response.CodeBadRequest, "invalid algorithm code")
@@ -114,7 +114,7 @@ func (h *CalculateHandler) Contract(c *gin.Context) {
 // InternalInvoke accepts a signed node-to-node invocation. The receiver deliberately
 // calls the local-only application path: SessionService.Resolve and CheckLease re-check
 // authoritative ownership and fencing before the local Runtime can execute. It never forwards.
-func (h *CalculateHandler) InternalInvoke(c *gin.Context) {
+func (h *ExecutionHandler) InternalInvoke(c *gin.Context) {
 	var req struct {
 		Code      string `json:"code"`
 		Method    string `json:"method"`

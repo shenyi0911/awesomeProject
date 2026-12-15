@@ -102,7 +102,7 @@ func TestSyncRoutesCoexistWithInvokeWildcard(t *testing.T) {
 		AlgorithmHandler:  handler.NewAlgorithmHandler(nil),
 		VersionHandler:    handler.NewVersionHandler(nil, 0),
 		InfoHandler:       handler.NewInfoHandler(nil),
-		CalculateHandler:  handler.NewCalculateHandler(nil),
+		ExecutionHandler:  handler.NewExecutionHandler(nil),
 		SyncExportHandler: handler.NewSyncExportHandler(nil),
 		SyncPullHandler:   handler.NewSyncPullHandler(nil),
 	})

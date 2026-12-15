@@ -41,7 +41,7 @@ func TestSignedForwarderExecutesInternalLocalPathExactlyOnce(t *testing.T) {
 	}
 	fake := &internalInvokeApp{}
 	engine := gin.New()
-	engine.POST(cluster.InternalInvokePath, cluster.RequireInternal(), verifier.Middleware(), handler.NewCalculateHandler(fake).InternalInvoke)
+	engine.POST(cluster.InternalInvokePath, cluster.RequireInternal(), verifier.Middleware(), handler.NewExecutionHandler(fake).InternalInvoke)
 	server := httptest.NewServer(engine)
 	defer server.Close()
 
@@ -67,7 +67,7 @@ func TestSignedForwarderExecutesInternalLocalPathExactlyOnce(t *testing.T) {
 func TestInternalInvokeRejectsTrailingJSON(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	fake := &internalInvokeApp{}
-	h := handler.NewCalculateHandler(fake)
+	h := handler.NewExecutionHandler(fake)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest(http.MethodPost, cluster.InternalInvokePath,
@@ -101,7 +101,7 @@ func TestInternalInvokeResponseShapeRemainsJSON(t *testing.T) {
 func TestInternalInvokeRejectsOversizedTrailingWhitespace(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	fake := &internalInvokeApp{}
-	h := handler.NewCalculateHandler(fake)
+	h := handler.NewExecutionHandler(fake)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	// A valid JSON object followed by enough whitespace to cross the hard limit used
@@ -121,7 +121,7 @@ func TestInternalInvokeRejectsOversizedTrailingWhitespace(t *testing.T) {
 func TestInternalInvokeRequiresJSONContentType(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	fake := &internalInvokeApp{}
-	h := handler.NewCalculateHandler(fake)
+	h := handler.NewExecutionHandler(fake)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest(http.MethodPost, cluster.InternalInvokePath,

@@ -22,7 +22,7 @@ type Dependencies struct {
 	AlgorithmHandler *handler.AlgorithmHandler
 	VersionHandler   *handler.VersionHandler
 	InfoHandler      *handler.InfoHandler
-	CalculateHandler *handler.CalculateHandler
+	ExecutionHandler *handler.ExecutionHandler
 	// SyncExportHandler is set on the central deployment; SyncPullHandler on the offline one.
 	SyncExportHandler *handler.SyncExportHandler
 	SyncPullHandler   *handler.SyncPullHandler
@@ -92,8 +92,8 @@ func New(deps *Dependencies) *gin.Engine {
 	})
 
 	// Internal invoke is isolated from the public API and is enabled only when a verifier is configured.
-	if deps.CalculateHandler != nil && deps.InternalVerifier != nil {
-		engine.POST(cluster.InternalInvokePath, cluster.RequireInternal(), deps.InternalVerifier.Middleware(), deps.CalculateHandler.InternalInvoke)
+	if deps.ExecutionHandler != nil && deps.InternalVerifier != nil {
+		engine.POST(cluster.InternalInvokePath, cluster.RequireInternal(), deps.InternalVerifier.Middleware(), deps.ExecutionHandler.InternalInvoke)
 	}
 
 	api := engine.Group("/api/v1")

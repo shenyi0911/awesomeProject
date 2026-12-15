@@ -203,7 +203,7 @@ func main() {
 		AlgorithmHandler:  handler.NewAlgorithmHandler(algoSvc),
 		VersionHandler:    handler.NewVersionHandler(verSvc, cfg.Server.MaxFileBytes),
 		InfoHandler:       handler.NewInfoHandler(infoSvc),
-		CalculateHandler:  handler.NewCalculateHandler(invokeApp),
+		ExecutionHandler:  handler.NewExecutionHandler(invokeApp),
 		SyncExportHandler: syncExportHandler,
 		SyncPullHandler:   syncPullHandler,
 		DeployMode:        cfg.Deploy.Mode,

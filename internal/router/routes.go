@@ -52,9 +52,9 @@ func registerRoutes(api *gin.RouterGroup, deps *Dependencies) {
 		sync.POST("/pull", deps.SyncPullHandler.Pull)
 	}
 
-	if deps.CalculateHandler != nil {
-		api.POST("/:code/:method", deps.CalculateHandler.InvokeGeneric)
-		api.GET("/:code/metadata", deps.CalculateHandler.Metadata) // Algorithm self-description.
-		api.GET("/:code/contract", deps.CalculateHandler.Contract) // Platform-side structured method contract.
+	if deps.ExecutionHandler != nil {
+		api.POST("/:code/:method", deps.ExecutionHandler.InvokeGeneric)
+		api.GET("/:code/metadata", deps.ExecutionHandler.Metadata) // Algorithm self-description.
+		api.GET("/:code/contract", deps.ExecutionHandler.Contract) // Platform-side structured method contract.
 	}
 }
