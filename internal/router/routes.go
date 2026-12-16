@@ -19,20 +19,20 @@ func registerRoutes(api *gin.RouterGroup, deps *Dependencies) {
 
 	versions := api.Group("/versions")
 	{
-		versions.POST("", deps.VersionHandler.Create)
-		versions.PUT("/:id", deps.VersionHandler.Update)
-		versions.GET("/:id", deps.VersionHandler.GetByID)
-		versions.GET("", deps.VersionHandler.List)
+		versions.POST("/create", deps.VersionHandler.Create)
+		versions.POST("/update/:id", deps.VersionHandler.Update)
+		versions.GET("/getByID/:id", deps.VersionHandler.GetByID)
+		versions.GET("/getByList", deps.VersionHandler.List)
 		// Status transitions: publish/archive need runtime coordination and are orchestrated by the application layer.
 		versions.POST("/:id/publish", deps.VersionHandler.Publish)
 		versions.POST("/:id/archive", deps.VersionHandler.Archive)
 		// Change logs.
-		versions.GET("/:id/changelog", deps.VersionHandler.ListChangeLog)
+		versions.GET("/getChangeLog/:id", deps.VersionHandler.ListChangeLog)
 		// Version files (each version owns an independent set).
-		versions.POST("/:id/files", deps.VersionHandler.UploadFile)
-		versions.GET("/:id/files/url", deps.VersionHandler.GetFileURL)
-		versions.GET("/:id/files/batch", deps.VersionHandler.DownloadBatch)
-		versions.DELETE("/:id/files", deps.VersionHandler.DeleteFile)
+		versions.POST("/:id/uploadFile", deps.VersionHandler.UploadFile)
+		versions.GET("/:id/getFileURL", deps.VersionHandler.GetFileURL)
+		versions.GET("/:id/downloadBatch", deps.VersionHandler.DownloadBatch)
+		versions.POST("/:id/deleteFile", deps.VersionHandler.DeleteFile)
 	}
 
 	info := api.Group("/info")

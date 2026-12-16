@@ -260,7 +260,7 @@ func (h *VersionHandler) DeleteFile(c *gin.Context) {
 }
 
 // DownloadBatch streams the selected version files as a zip archive, preserving relative paths.
-// Usage: GET /versions/:id/files/batch?key=<path1>&key=<path2>
+// Usage: GET /versions/:id/downloadBatch?key=<path1>&key=<path2>
 // Returns the raw zip stream (application/zip) instead of the business envelope so browsers can save it directly.
 func (h *VersionHandler) DownloadBatch(c *gin.Context) {
 	keys := c.QueryArray("key")
