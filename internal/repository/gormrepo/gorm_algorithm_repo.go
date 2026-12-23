@@ -48,14 +48,17 @@ func likePattern(v string) string {
 	return "%" + strings.ToLower(v) + "%"
 }
 
-// filtered builds the shared name/code filter.
-func (r *gormAlgorithmRepo) filtered(ctx context.Context, name, code string) *gorm.DB {
+// filtered applies list filters before both counting and paging.
+func (r *gormAlgorithmRepo) filtered(ctx context.Context, filter request.AlgorithmFilter) *gorm.DB {
 	q := r.db.WithContext(ctx).Table("algorithms")
-	if name != "" {
-		q = q.Where("LOWER(name) LIKE ?", likePattern(name))
+	if filter.Name != "" {
+		q = q.Where("LOWER(name) LIKE ?", likePattern(filter.Name))
 	}
-	if code != "" {
-		q = q.Where("LOWER(code) LIKE ?", likePattern(code))
+	if filter.Code != "" {
+		q = q.Where("LOWER(code) LIKE ?", likePattern(filter.Code))
+	}
+	if len(filter.ExcludeCodes) > 0 {
+		q = q.Where("algorithms.code NOT IN ?", filter.ExcludeCodes)
 	}
 	return q
 }
@@ -146,11 +149,11 @@ func (r *gormAlgorithmRepo) GetByCode(ctx context.Context, code string) (*entity
 // Paging is normalized by the caller (service); the repository does not truncate.
 func (r *gormAlgorithmRepo) List(ctx context.Context, filter request.AlgorithmFilter) ([]entity.Algorithm, int, error) {
 	var total int64
-	if err := r.filtered(ctx, filter.Name, filter.Code).Count(&total).Error; err != nil {
+	if err := r.filtered(ctx, filter).Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
-	q := r.filtered(ctx, filter.Name, filter.Code)
+	q := r.filtered(ctx, filter)
 	if filter.AfterID != "" {
 		anchor, err := r.algorithmCursorAnchor(ctx, filter.AfterID)
 		if err != nil {

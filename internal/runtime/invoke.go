@@ -3,12 +3,15 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"regexp"
 	"strings"
 	"time"
+
+	"algorithm-platform/pkg/logger"
 )
 
 // defaultMaxResponseBytes caps an algorithm response when Options.MaxResponseBytes is unset.
@@ -36,6 +39,7 @@ func (m *Manager) Invoke(ctx context.Context, code, daprMethod, httpMethod strin
 	ready := inst.manifest != nil
 	healthy := inst.healthy.Load()
 	daprHTTPPort := inst.daprHTTP
+	appPort, launchedProcess := inst.appPort, inst.cmd
 	inst.mu.Unlock()
 
 	if !ready || !healthy {
@@ -43,6 +47,43 @@ func (m *Manager) Invoke(ctx context.Context, code, daprMethod, httpMethod strin
 	}
 
 	target := fmt.Sprintf("http://localhost:%d/v1.0/invoke/%s/method/%s", daprHTTPPort, code, daprMethod)
+	callCtx, cancel := context.WithTimeout(ctx, m.opts.InvokeTimeout)
+	defer cancel()
+	response, status, err := m.invokeHTTP(callCtx, httpMethod, target, body, headers)
+	if err != nil || appPort <= 0 || !daprAddressUnavailable(code, status, response) {
+		return response, status, err
+	}
+
+	// Dapr can lose its discovery entry while the local, platform-owned application is healthy.
+	// This error occurs before dispatch. Ordinary application failures must never be replayed.
+	inst.mu.Lock()
+	sameInstance := inst.healthy.Load() && inst.appPort == appPort && inst.cmd == launchedProcess
+	inst.mu.Unlock()
+	if !sameInstance {
+		return response, status, err
+	}
+	logger.Debug("Dapr address unavailable, invoking healthy local application", "code", code, "method", daprMethod)
+	target = fmt.Sprintf("http://127.0.0.1:%d/%s", appPort, daprMethod)
+	return m.invokeHTTP(callCtx, httpMethod, target, body, headers)
+}
+
+func daprAddressUnavailable(code string, status int, body []byte) bool {
+	if status != http.StatusInternalServerError {
+		return false
+	}
+	var failure struct {
+		ErrorCode string `json:"errorCode"`
+		Message   string `json:"message"`
+	}
+	if json.Unmarshal(body, &failure) != nil || failure.ErrorCode != "ERR_DIRECT_INVOKE" {
+		return false
+	}
+	prefix := fmt.Sprintf("failed to invoke, id: %s, err: ", code)
+	return failure.Message == prefix+"couldn't find service: "+code ||
+		failure.Message == prefix+"timeout waiting for address for app id "+code
+}
+
+func (m *Manager) invokeHTTP(ctx context.Context, httpMethod, target string, body []byte, headers http.Header) ([]byte, int, error) {
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
@@ -57,10 +98,6 @@ func (m *Manager) Invoke(ctx context.Context, code, daprMethod, httpMethod strin
 			req.Header.Set(k, v)
 		}
 	}
-
-	callCtx, cancel := context.WithTimeout(ctx, m.opts.InvokeTimeout)
-	defer cancel()
-	req = req.WithContext(callCtx)
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

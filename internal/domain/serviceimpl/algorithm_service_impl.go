@@ -202,11 +202,12 @@ func (s *algorithmService) GetContract(ctx context.Context, code string) ([]mani
 func (s *algorithmService) List(ctx context.Context, req request.ListAlgorithmRequest) ([]entity.Algorithm, int, error) {
 	limit, offset := paging.Normalize(req.Limit, req.Offset)
 	return s.repo.List(ctx, request.AlgorithmFilter{
-		Name:    req.Name,
-		Code:    req.Code,
-		AfterID: req.AfterID,
-		Limit:   limit,
-		Offset:  offset,
+		Name:         req.Name,
+		Code:         req.Code,
+		ExcludeCodes: req.ExcludeCodes,
+		AfterID:      req.AfterID,
+		Limit:        limit,
+		Offset:       offset,
 	})
 }
 
